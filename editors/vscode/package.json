@@ -1,0 +1,23 @@
+{
+  "name": "wind-lang",
+  "displayName": "Wind Language",
+  "description": "Подсветка и LSP для языка Wind (.wnd)",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages"],
+  "activationEvents": ["onLanguage:wind"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [{
+      "id": "wind",
+      "aliases": ["Wind", "wind"],
+      "extensions": [".wnd"],
+      "configuration": "./language-configuration.json"
+    }],
+    "grammars": [{
+      "language": "wind",
+      "scopeName": "source.wind",
+      "path": "./syntaxes/wind.tmLanguage.json"
+    }]
+  }
+}
