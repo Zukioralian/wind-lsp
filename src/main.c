@@ -214,6 +214,7 @@ static void publish_diagnostics(Doc *d) {
     send_msg(out);
 }
 
+
 static void handle_completion(int id, Doc *d) {
     static const char *kw[] = {
         "func.", "global ", "int.", "str.", "frac.", "bool.",
@@ -250,14 +251,9 @@ static void handle_completion(int id, Doc *d) {
     send_msg(out);
 }
 
-static void handle_definition(int id, Doc *d, int line, int ch) {
-    if (!d || !d->text) {
-        char out[128];
-        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
-        send_msg(out);
-        return;
-    }
-    const char *p = d->text;
+
+static size_t extract_word_at(const char *text, int line, int ch, char *word, size_t sz) {
+    const char *p = text;
     int cur_l = 0;
     while (*p && cur_l < line) {
         if (*p == '\n') cur_l++;
@@ -266,11 +262,22 @@ static void handle_definition(int id, Doc *d, int line, int ch) {
     const char *ls = p;
     for (int i = 0; i < ch && *p && *p != '\n'; i++) p++;
     while (p > ls && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) p--;
-    char word[128];
     size_t wlen = 0;
-    while (*p && (isalnum((unsigned char)*p) || *p == '_') && wlen + 1 < sizeof word)
+    while (*p && (isalnum((unsigned char)*p) || *p == '_') && wlen + 1 < sz)
         word[wlen++] = *p++;
     word[wlen] = '\0';
+    return wlen;
+}
+
+static void handle_definition(int id, Doc *d, int line, int ch) {
+    if (!d || !d->text) {
+        char out[128];
+        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        send_msg(out);
+        return;
+    }
+    char word[128];
+    size_t wlen = extract_word_at(d->text, line, ch, word, sizeof word);
 
     char pat[160];
     snprintf(pat, sizeof pat, "func.%s(", word);
@@ -293,6 +300,155 @@ static void handle_definition(int id, Doc *d, int line, int ch) {
     send_msg(out);
 }
 
+static void handle_hover(int id, Doc *d, int line, int ch) {
+    if (!d || !d->text) {
+        char out[128];
+        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        send_msg(out);
+        return;
+    }
+    char word[128];
+    size_t wlen = extract_word_at(d->text, line, ch, word, sizeof word);
+    if (wlen == 0) {
+        char out[128];
+        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        send_msg(out);
+        return;
+    }
+
+    char sig[512] = {0};
+    char pat[160];
+    snprintf(pat, sizeof pat, "func.%s(", word);
+    const char *found = strstr(d->text, pat);
+    if (found) {
+        size_t i = 0;
+        while (found[i] && found[i] != '\n' && found[i] != '{' && i + 1 < sizeof sig) {
+            sig[i] = found[i];
+            i++;
+        }
+        while (i > 0 && (sig[i - 1] == ' ' || sig[i - 1] == '\t' || sig[i - 1] == '\r')) i--;
+        sig[i] = '\0';
+    } else {
+        const char *p = d->text;
+        while ((p = strstr(p, "global ")) != NULL) {
+            const char *q = p + 7;
+            while (*q == ' ' || *q == '\t') q++;
+            const char *dot = strchr(q, '.');
+            const char *nl = strchr(q, '\n');
+            if (dot && (!nl || dot < nl)) {
+                const char *name = dot + 1;
+                if (!strncmp(name, word, wlen) &&
+                    !isalnum((unsigned char)name[wlen]) && name[wlen] != '_') {
+                    size_t i = 0;
+                    while (p[i] && p[i] != '\n' && p[i] != '\r' && i + 1 < sizeof sig) {
+                        sig[i] = p[i];
+                        i++;
+                    }
+                    sig[i] = '\0';
+                    break;
+                }
+            }
+            p += 7;
+        }
+    }
+
+    if (!sig[0]) {
+        char out[128];
+        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        send_msg(out);
+        return;
+    }
+
+    char esig[1024], out[1536];
+    json_escape(sig, esig, sizeof esig);
+    snprintf(out, sizeof out,
+             "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"contents\":{"
+             "\"kind\":\"markdown\",\"value\":\"```wind\\n%s\\n```\"}}}",
+             id, esig);
+    send_msg(out);
+}
+
+static void handle_document_symbol(int id, Doc *d) {
+    char out[65536];
+    snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
+    if (d && d->text) {
+        int first = 1;
+        int ln = 0;
+        const char *line_start = d->text;
+        while (line_start && *line_start) {
+            const char *nl = strchr(line_start, '\n');
+            size_t llen = nl ? (size_t)(nl - line_start) : strlen(line_start);
+
+            const char *p = line_start;
+            while (p < line_start + llen) {
+                const char *f = strstr(p, "func.");
+                if (f && f < line_start + llen) {
+                    const char *np = f + 5;
+                    char name[128];
+                    size_t j = 0;
+                    while (np < line_start + llen && (isalnum((unsigned char)*np) || *np == '_') && j + 1 < sizeof name)
+                        name[j++] = *np++;
+                    name[j] = '\0';
+                    if (j > 0) {
+                        int col = (int)(f - line_start);
+                        int ecol = col + 5 + (int)j;
+                        char item[512];
+                        snprintf(item, sizeof item,
+                                 "%s{\"name\":\"%s\",\"kind\":12,"
+                                 "\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},"
+                                 "\"selectionRange\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}}}",
+                                 first ? "" : ",", name, ln, col, ln, ecol, ln, col, ln, ecol);
+                        strncat(out, item, sizeof out - strlen(out) - 1);
+                        first = 0;
+                    }
+                    p = np;
+                } else {
+                    break;
+                }
+            }
+
+            p = line_start;
+            while (p < line_start + llen) {
+                const char *g = strstr(p, "global ");
+                if (g && g < line_start + llen) {
+                    const char *q = g + 7;
+                    while (q < line_start + llen && (*q == ' ' || *q == '\t')) q++;
+                    while (q < line_start + llen && (isalnum((unsigned char)*q) || *q == '_')) q++;
+                    if (q < line_start + llen && *q == '.') {
+                        q++;
+                        char name[128];
+                        size_t j = 0;
+                        while (q < line_start + llen && (isalnum((unsigned char)*q) || *q == '_') && j + 1 < sizeof name)
+                            name[j++] = *q++;
+                        name[j] = '\0';
+                        if (j > 0) {
+                            int col = (int)(g - line_start);
+                            int ecol = (int)(q - line_start);
+                            char item[512];
+                            snprintf(item, sizeof item,
+                                     "%s{\"name\":\"%s\",\"kind\":13,"
+                                     "\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},"
+                                     "\"selectionRange\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}}}",
+                                     first ? "" : ",", name, ln, col, ln, ecol, ln, col, ln, ecol);
+                            strncat(out, item, sizeof out - strlen(out) - 1);
+                            first = 0;
+                        }
+                    }
+                    p = g + 7;
+                } else {
+                    break;
+                }
+            }
+
+            if (!nl) break;
+            line_start = nl + 1;
+            ln++;
+        }
+    }
+    strncat(out, "]}", sizeof out - strlen(out) - 1);
+    send_msg(out);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) snprintf(g_wind_bin, sizeof g_wind_bin, "%s", argv[1]);
     char *msg;
@@ -307,7 +463,9 @@ int main(int argc, char **argv) {
                      "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"capabilities\":{"
                      "\"textDocumentSync\":1,"
                      "\"completionProvider\":{\"triggerCharacters\":[\".\"]},"
-                     "\"definitionProvider\":true}}}", id);
+                     "\"definitionProvider\":true,"
+                     "\"hoverProvider\":true,"
+                     "\"documentSymbolProvider\":true}}}", id);
             send_msg(out);
         } else if (!strcmp(method, "shutdown")) {
             char out[128];
@@ -341,6 +499,16 @@ int main(int argc, char **argv) {
             int line = json_get_int(msg, "line");
             int ch = json_get_int(msg, "character");
             handle_definition(id, find_or_add_doc(uri), line, ch);
+        } else if (!strcmp(method, "textDocument/hover")) {
+            char uri[1024] = {0};
+            json_get_str(msg, "uri", uri, sizeof uri);
+            int line = json_get_int(msg, "line");
+            int ch = json_get_int(msg, "character");
+            handle_hover(id, find_or_add_doc(uri), line, ch);
+        } else if (!strcmp(method, "textDocument/documentSymbol")) {
+            char uri[1024] = {0};
+            json_get_str(msg, "uri", uri, sizeof uri);
+            handle_document_symbol(id, find_or_add_doc(uri));
         }
         free(msg);
     }
