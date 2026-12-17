@@ -26,4 +26,5 @@ make
 - **VS Code**: скопируй `editors/vscode` в `~/.vscode/extensions/wind-lang` (нужен `wind-lsp` и `wind` в `PATH`).
 
 > [!NOTE]
-> Экспериментальный проект, навайбкоджено.
+> Экспериментальный проект, может работать не стабильно.
+> created by gemini
