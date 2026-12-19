@@ -1,14 +1,18 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <ctype.h>
+#include <dirent.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define MAX_DOCS 64
-#define MAX_SYMS 512
+#define MAX_DOCS  64
+#define MAX_SYMS  4096
+#define MAX_FILES 256
 
 typedef struct {
     char uri[1024];
@@ -16,22 +20,96 @@ typedef struct {
     char *text;
 } Doc;
 
+typedef struct {
+    char name[128];
+    char uri[1024];
+    char sig[512];
+    int  line;      /* 0-based */
+    int  col;       /* UTF-16 units from line start */
+    int  name_len;  /* bytes, ASCII identifiers only */
+    int  kind;      /* 3 = function, 6 = variable */
+} Sym;
+
+typedef struct {
+    char uri[1024];
+    char path[1024];
+    char *text;
+} SrcFile;
+
+typedef struct {
+    char *s;
+    size_t len;
+    size_t cap;
+} Buf;
+
 static Doc g_docs[MAX_DOCS];
 static int g_ndocs = 0;
 static char g_wind_bin[512] = "wind";
+static Sym g_syms[MAX_SYMS];
+static int g_nsyms = 0;
+static SrcFile g_files[MAX_FILES];
+static int g_nfiles = 0;
+static char g_root[1024] = {0};
 
-static Doc *find_or_add_doc(const char *uri) {
-    for (int i = 0; i < g_ndocs; i++)
-        if (!strcmp(g_docs[i].uri, uri)) return &g_docs[i];
-    if (g_ndocs >= MAX_DOCS) return NULL;
-    Doc *d = &g_docs[g_ndocs++];
-    snprintf(d->uri, sizeof d->uri, "%s", uri);
-    if (!strncmp(uri, "file://", 7))
-        snprintf(d->path, sizeof d->path, "%s", uri + 7);
-    else
-        snprintf(d->path, sizeof d->path, "%s", uri);
-    d->text = NULL;
-    return d;
+/* ---------- growable output buffer ---------- */
+
+static void buf_reserve(Buf *b, size_t extra) {
+    if (b->len + extra + 1 <= b->cap) return;
+    size_t nc = b->cap ? b->cap : 1024;
+    while (nc < b->len + extra + 1) nc *= 2;
+    char *ns = realloc(b->s, nc);
+    if (!ns) exit(1);
+    b->s = ns;
+    b->cap = nc;
+    b->s[b->len] = '\0';
+}
+
+static void buf_addn(Buf *b, const char *s, size_t n) {
+    buf_reserve(b, n);
+    memcpy(b->s + b->len, s, n);
+    b->len += n;
+    b->s[b->len] = '\0';
+}
+
+static void buf_adds(Buf *b, const char *s) {
+    buf_addn(b, s, strlen(s));
+}
+
+static void buf_addf(Buf *b, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        buf_reserve(b, (size_t)n);
+        vsnprintf(b->s + b->len, (size_t)n + 1, fmt, ap2);
+        b->len += (size_t)n;
+    }
+    va_end(ap2);
+}
+
+static void buf_json_str(Buf *b, const char *s) {
+    buf_adds(b, "\"");
+    for (const char *p = s ? s : ""; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"') buf_adds(b, "\\\"");
+        else if (c == '\\') buf_adds(b, "\\\\");
+        else if (c == '\n') buf_adds(b, "\\n");
+        else if (c == '\r') buf_adds(b, "\\r");
+        else if (c == '\t') buf_adds(b, "\\t");
+        else if (c < 0x20) buf_addf(b, "\\u%04x", c);
+        else buf_addn(b, (const char *)p, 1);
+    }
+    buf_adds(b, "\"");
+}
+
+static void send_buf(Buf *b) {
+    printf("Content-Length: %zu\r\n\r\n%s", b->len, b->s ? b->s : "");
+    fflush(stdout);
+    free(b->s);
+    b->s = NULL;
+    b->len = b->cap = 0;
 }
 
 static void send_msg(const char *json) {
@@ -61,20 +139,77 @@ static char *read_msg(void) {
     return buf;
 }
 
+/* ---------- minimal JSON extraction ---------- */
+
 static const char *json_find_key(const char *json, const char *key) {
     char pat[128];
+    if (!json || !key) return NULL;
     snprintf(pat, sizeof pat, "\"%s\"", key);
     const char *p = json;
     while ((p = strstr(p, pat)) != NULL) {
         p += strlen(pat);
-        while (*p == ' ' || *p == '\t') p++;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
         if (*p == ':') {
             p++;
-            while (*p == ' ' || *p == '\t') p++;
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
             return p;
         }
     }
     return NULL;
+}
+
+static int hex4(const char *p) {
+    int v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return -1;
+        v = (v << 4) | d;
+    }
+    return v;
+}
+
+/* Writes UTF-8 for codepoint cp at dst, returns bytes written. */
+static int put_utf8(unsigned cp, char *dst) {
+    if (cp < 0x80) { dst[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        dst[0] = (char)(0xC0 | (cp >> 6));
+        dst[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        dst[0] = (char)(0xE0 | (cp >> 12));
+        dst[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        dst[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    dst[0] = (char)(0xF0 | (cp >> 18));
+    dst[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    dst[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    dst[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+/* Decodes a \uXXXX escape (possibly a surrogate pair) at p (pointing at 'u').
+   Advances *pp past the sequence and returns bytes written, or 0 on error. */
+static int decode_uescape(const char *p, const char **pp, char *dst) {
+    if (p[0] != 'u') return 0;
+    int cp = hex4(p + 1);
+    if (cp < 0) return 0;
+    const char *q = p + 5;
+    if (cp >= 0xD800 && cp <= 0xDBFF && q[0] == '\\' && q[1] == 'u') {
+        int lo = hex4(q + 2);
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            q += 6;
+        }
+    }
+    *pp = q;
+    if (cp < 0 || cp > 0x10FFFF) return 0;
+    return put_utf8((unsigned)cp, dst);
 }
 
 static int json_get_str(const char *json, const char *key, char *out, size_t sz) {
@@ -85,11 +220,26 @@ static int json_get_str(const char *json, const char *key, char *out, size_t sz)
     while (*p && *p != '"' && i + 1 < sz) {
         if (*p == '\\' && p[1]) {
             p++;
-            if (*p == 'n') out[i++] = '\n';
-            else if (*p == 'r') out[i++] = '\r';
-            else if (*p == 't') out[i++] = '\t';
-            else out[i++] = *p;
-            p++;
+            if (*p == 'u') {
+                const char *np = p;
+                char tmp[4];
+                int n = decode_uescape(p, &np, tmp);
+                if (n > 0 && i + (size_t)n + 1 <= sz) {
+                    memcpy(out + i, tmp, (size_t)n);
+                    i += (size_t)n;
+                    p = np;
+                } else {
+                    p++;
+                }
+            } else {
+                if (*p == 'n') out[i++] = '\n';
+                else if (*p == 'r') out[i++] = '\r';
+                else if (*p == 't') out[i++] = '\t';
+                else if (*p == 'b') out[i++] = '\b';
+                else if (*p == 'f') out[i++] = '\f';
+                else out[i++] = *p;
+                p++;
+            }
         } else {
             out[i++] = *p++;
         }
@@ -106,14 +256,27 @@ static char *json_get_str_alloc(const char *json, const char *key) {
     char *out = malloc(cap);
     if (!out) return NULL;
     while (*p && *p != '"') {
-        if (len + 4 >= cap) { cap *= 2; out = realloc(out, cap); }
+        if (len + 8 >= cap) { cap *= 2; out = realloc(out, cap); if (!out) return NULL; }
         if (*p == '\\' && p[1]) {
             p++;
-            if (*p == 'n') out[len++] = '\n';
-            else if (*p == 'r') out[len++] = '\r';
-            else if (*p == 't') out[len++] = '\t';
-            else out[len++] = *p;
-            p++;
+            if (*p == 'u') {
+                const char *np = p;
+                char tmp[4];
+                int n = decode_uescape(p, &np, tmp);
+                if (n > 0) {
+                    memcpy(out + len, tmp, (size_t)n);
+                    len += (size_t)n;
+                    p = np;
+                } else {
+                    p++;
+                }
+            } else {
+                if (*p == 'n') out[len++] = '\n';
+                else if (*p == 'r') out[len++] = '\r';
+                else if (*p == 't') out[len++] = '\t';
+                else out[len++] = *p;
+                p++;
+            }
         } else {
             out[len++] = *p++;
         }
@@ -128,17 +291,355 @@ static int json_get_int(const char *json, const char *key) {
     return atoi(p);
 }
 
-static void json_escape(const char *src, char *dst, size_t sz) {
-    size_t j = 0;
-    for (size_t i = 0; src && src[i] && j + 3 < sz; i++) {
-        char c = src[i];
-        if (c == '"' || c == '\\') { dst[j++] = '\\'; dst[j++] = c; }
-        else if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
-        else if (c == '\r') continue;
-        else dst[j++] = c;
-    }
-    dst[j] = '\0';
+static int json_get_bool(const char *json, const char *key) {
+    const char *p = json_find_key(json, key);
+    if (!p) return -1;
+    if (!strncmp(p, "true", 4)) return 1;
+    if (!strncmp(p, "false", 5)) return 0;
+    return -1;
 }
+
+/* ---------- UTF-8 / UTF-16 positions ---------- */
+
+static int utf8_seq_len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+static unsigned utf8_cp(const unsigned char *s, int n) {
+    if (n == 1) return s[0];
+    if (n == 2) return ((unsigned)(s[0] & 0x1F) << 6) | (unsigned)(s[1] & 0x3F);
+    if (n == 3) return ((unsigned)(s[0] & 0x0F) << 12) | ((unsigned)(s[1] & 0x3F) << 6) |
+                       (unsigned)(s[2] & 0x3F);
+    return ((unsigned)(s[0] & 0x07) << 18) | ((unsigned)(s[1] & 0x3F) << 12) |
+           ((unsigned)(s[2] & 0x3F) << 6) | (unsigned)(s[3] & 0x3F);
+}
+
+static const char *line_start_at(const char *text, int line) {
+    const char *p = text ? text : "";
+    while (line > 0 && *p) {
+        if (*p == '\n') line--;
+        p++;
+    }
+    return p;
+}
+
+/* LSP position (line, UTF-16 character) to a byte pointer into text. */
+static const char *pos_to_ptr(const char *text, int line, int character) {
+    const char *p = text ? text : "";
+    int l = 0;
+    while (l < line && *p) {
+        if (*p == '\n') l++;
+        p++;
+    }
+    if (l < line) return p + strlen(p);
+    int units = 0;
+    while (*p && *p != '\n' && *p != '\r') {
+        int n = utf8_seq_len((unsigned char)*p);
+        int k = 0;
+        while (k < n && p[k] && p[k] != '\n' && p[k] != '\r') k++;
+        int w = 1;
+        if (k == 4) {
+            unsigned cp = utf8_cp((const unsigned char *)p, k);
+            w = cp >= 0x10000 ? 2 : 1;
+        }
+        if (units + w > character) break;
+        units += w;
+        p += k;
+    }
+    return p;
+}
+
+/* UTF-16 column of byte pointer at inside its line. */
+static int col16(const char *line_start, const char *at) {
+    int units = 0;
+    const char *p = line_start;
+    while (p < at && *p && *p != '\n' && *p != '\r') {
+        int n = utf8_seq_len((unsigned char)*p);
+        int k = 0;
+        while (k < n && p[k] && p[k] != '\n' && p[k] != '\r') k++;
+        if (k == 4) {
+            unsigned cp = utf8_cp((const unsigned char *)p, k);
+            units += cp >= 0x10000 ? 2 : 1;
+        } else {
+            units += 1;
+        }
+        p += k;
+    }
+    return units;
+}
+
+static void offset_to_pos(const char *text, size_t off, int *line, int *character) {
+    int ln = 0;
+    const char *ls = text ? text : "";
+    const char *end = ls + off;
+    if (end > ls + strlen(ls)) end = ls + strlen(ls);
+    for (const char *p = ls; p < end; p++)
+        if (*p == '\n') { ln++; ls = p + 1; }
+    *line = ln;
+    *character = col16(ls, end);
+}
+
+static int is_ident(unsigned char c) {
+    return isalnum(c) || c == '_';
+}
+
+/* Identifier around a byte position in text (UTF-16 aware entry point). */
+static size_t word_at_pos(const char *text, int line, int ch, char *word, size_t sz) {
+    const char *p = pos_to_ptr(text, line, ch);
+    const char *start = p;
+    while (start > text && is_ident((unsigned char)start[-1]) && start[-1] != '\n') start--;
+    size_t n = 0;
+    while (is_ident((unsigned char)*p) && n + 1 < sz) word[n++] = *p++;
+    /* Cursor in the middle of a word: take the whole word, not just the tail. */
+    if (n > 0) {
+        size_t back = 0;
+        while (start < p && back + n + 1 < sz) back++;
+        if (back > 0) {
+            char full[256];
+            size_t fn = 0;
+            for (const char *q = start; is_ident((unsigned char)*q) && fn + 1 < sizeof full; q++)
+                full[fn++] = *q;
+            if (fn > 0) {
+                full[fn] = '\0';
+                size_t cp = fn < sz ? fn : sz - 1;
+                memcpy(word, full, cp);
+                word[cp] = '\0';
+                return cp;
+            }
+        }
+    }
+    word[n] = '\0';
+    return n;
+}
+
+/* ---------- workspace index ---------- */
+
+static void index_drop_uri(const char *uri) {
+    for (int i = 0; i < g_nfiles; i++) {
+        if (!strcmp(g_files[i].uri, uri)) {
+            free(g_files[i].text);
+            memmove(&g_files[i], &g_files[i + 1], (size_t)(g_nfiles - i - 1) * sizeof(SrcFile));
+            g_nfiles--;
+            break;
+        }
+    }
+    int w = 0;
+    for (int i = 0; i < g_nsyms; i++) {
+        if (strcmp(g_syms[i].uri, uri) != 0) {
+            if (w != i) g_syms[w] = g_syms[i];
+            w++;
+        }
+    }
+    g_nsyms = w;
+}
+
+static void add_sym(int kind, const char *name, size_t name_len, const char *uri,
+                    int line, int col, const char *sig) {
+    if (g_nsyms >= MAX_SYMS) return;
+    Sym *s = &g_syms[g_nsyms++];
+    if (name_len >= sizeof s->name) name_len = sizeof s->name - 1;
+    memcpy(s->name, name, name_len);
+    s->name[name_len] = '\0';
+    snprintf(s->uri, sizeof s->uri, "%s", uri);
+    snprintf(s->sig, sizeof s->sig, "%s", sig ? sig : "");
+    s->line = line;
+    s->col = col;
+    s->name_len = (int)name_len;
+    s->kind = kind;
+}
+
+/* Parse function and global declarations from a buffer. */
+static void parse_syms(const char *uri, const char *text) {
+    if (!text) return;
+    int ln = 0;
+    for (const char *ls = text; *ls; ln++) {
+        const char *nl = strchr(ls, '\n');
+        const char *le = nl ? nl : ls + strlen(ls);
+        const char *p = ls;
+        while (p < le && (*p == ' ' || *p == '\t')) p++;
+        int is_comment = (p + 1 < le && p[0] == '/' && p[1] == '/');
+        if (!is_comment) {
+            for (const char *q = ls; q < le; q++) {
+                if (q + 5 <= le && !strncmp(q, "func.", 5)) {
+                    const char *n = q + 5;
+                    const char *ne = n;
+                    while (ne < le && is_ident((unsigned char)*ne)) ne++;
+                    if (ne > n) {
+                        const char *se = le;
+                        for (const char *r = q; r < le; r++)
+                            if (*r == '{') { se = r; break; }
+                        while (se > q && (se[-1] == ' ' || se[-1] == '\t' || se[-1] == '\r')) se--;
+                        char sig[512];
+                        size_t sl = (size_t)(se - q);
+                        if (sl >= sizeof sig) sl = sizeof sig - 1;
+                        memcpy(sig, q, sl);
+                        sig[sl] = '\0';
+                        add_sym(3, n, (size_t)(ne - n), uri, ln, col16(ls, n), sig);
+                        q = ne - 1;
+                    }
+                } else if (q + 6 <= le && !strncmp(q, "global", 6) &&
+                           (q == ls || !is_ident((unsigned char)q[-1]))) {
+                    const char *r = q + 6;
+                    if (r < le && (*r == ' ' || *r == '\t')) {
+                        while (r < le && (*r == ' ' || *r == '\t')) r++;
+                        while (r < le && is_ident((unsigned char)*r)) r++;
+                        if (r < le && *r == '.' && r + 1 < le && is_ident((unsigned char)r[1])) {
+                            const char *n = r + 1;
+                            const char *ne = n;
+                            while (ne < le && is_ident((unsigned char)*ne)) ne++;
+                            const char *se = le;
+                            for (const char *x = q; x < le; x++)
+                                if ((x[0] == '/' && x + 1 < le && x[1] == '/') || *x == '=') { se = x; break; }
+                            while (se > q && (se[-1] == ' ' || se[-1] == '\t' || se[-1] == '\r')) se--;
+                            char sig[512];
+                            size_t sl = (size_t)(se - q);
+                            if (sl >= sizeof sig) sl = sizeof sig - 1;
+                            memcpy(sig, q, sl);
+                            sig[sl] = '\0';
+                            add_sym(6, n, (size_t)(ne - n), uri, ln, col16(ls, n), sig);
+                            q = ne - 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (!nl) break;
+        ls = nl + 1;
+    }
+}
+
+static void index_upsert(const char *uri, const char *path, const char *text) {
+    index_drop_uri(uri);
+    if (g_nfiles >= MAX_FILES || !text) return;
+    SrcFile *f = &g_files[g_nfiles++];
+    snprintf(f->uri, sizeof f->uri, "%s", uri);
+    snprintf(f->path, sizeof f->path, "%s", path ? path : "");
+    f->text = malloc(strlen(text) + 1);
+    if (!f->text) { g_nfiles--; return; }
+    strcpy(f->text, text);
+    parse_syms(uri, text);
+}
+
+static char *read_whole_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0 || sz > 4 * 1024 * 1024) { fclose(f); return NULL; }
+    rewind(f);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static void path_to_uri(const char *path, char *uri, size_t sz) {
+    size_t n = strlen(path);
+    if (n + 8 > sz) n = sz - 8;
+    memcpy(uri, "file://", 7);
+    memcpy(uri + 7, path, n);
+    uri[7 + n] = '\0';
+}
+
+static Doc *find_doc(const char *uri) {
+    for (int i = 0; i < g_ndocs; i++)
+        if (!strcmp(g_docs[i].uri, uri)) return &g_docs[i];
+    return NULL;
+}
+
+static void walk_dir(const char *dir, int depth) {
+    if (depth > 8) return;
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char path[2048];
+        if (snprintf(path, sizeof path, "%s/%s", dir, de->d_name) >= (int)sizeof path) continue;
+        struct stat st;
+        if (stat(path, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (!strcmp(de->d_name, "node_modules") || !strcmp(de->d_name, "target") ||
+                !strcmp(de->d_name, "build"))
+                continue;
+            walk_dir(path, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            size_t l = strlen(path);
+            if (l > 4 && !strcmp(path + l - 4, ".wnd")) {
+                char uri[1024];
+                path_to_uri(path, uri, sizeof uri);
+                Doc *open = find_doc(uri);
+                if (open && open->text) {
+                    index_upsert(uri, path, open->text);
+                } else {
+                    char *txt = read_whole_file(path);
+                    if (txt) {
+                        index_upsert(uri, path, txt);
+                        free(txt);
+                    }
+                }
+            }
+        }
+        if (g_nfiles >= MAX_FILES) break;
+    }
+    closedir(dp);
+}
+
+static void index_build(const char *root) {
+    while (g_nfiles > 0) {
+        g_nfiles--;
+        free(g_files[g_nfiles].text);
+        g_files[g_nfiles].text = NULL;
+    }
+    g_nsyms = 0;
+    if (root && root[0]) walk_dir(root, 0);
+    /* Make sure every open buffer is indexed even outside the workspace. */
+    for (int i = 0; i < g_ndocs; i++) {
+        if (!g_docs[i].text) continue;
+        index_upsert(g_docs[i].uri, g_docs[i].path, g_docs[i].text);
+    }
+}
+
+static Sym *find_sym(const char *name, const char *prefer_uri, int want_kind) {
+    Sym *best = NULL;
+    for (int i = 0; i < g_nsyms; i++) {
+        if (strcmp(g_syms[i].name, name) != 0) continue;
+        if (want_kind && g_syms[i].kind != want_kind) continue;
+        if (prefer_uri && !strcmp(g_syms[i].uri, prefer_uri)) return &g_syms[i];
+        if (!best) best = &g_syms[i];
+    }
+    return best;
+}
+
+static void buf_location(Buf *b, const char *uri, int line, int col, int len) {
+    buf_adds(b, "{\"uri\":");
+    buf_json_str(b, uri);
+    buf_addf(b, ",\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
+                "\"end\":{\"line\":%d,\"character\":%d}}}",
+             line, col, line, col + len);
+}
+
+static Doc *find_or_add_doc(const char *uri) {
+    Doc *d = find_doc(uri);
+    if (d) return d;
+    if (g_ndocs >= MAX_DOCS) return NULL;
+    d = &g_docs[g_ndocs++];
+    snprintf(d->uri, sizeof d->uri, "%s", uri);
+    if (!strncmp(uri, "file://", 7))
+        snprintf(d->path, sizeof d->path, "%s", uri + 7);
+    else
+        snprintf(d->path, sizeof d->path, "%s", uri);
+    d->text = NULL;
+    return d;
+}
+
+/* ---------- diagnostics ---------- */
 
 static void publish_diagnostics(Doc *d) {
     if (!d || !d->text) return;
@@ -167,10 +668,11 @@ static void publish_diagnostics(Doc *d) {
     }
     close(in_p[1]);
 
-    char diag_buf[32768];
+    char *diag_buf = malloc(262144);
+    if (!diag_buf) { close(out_p[0]); waitpid(pid, NULL, 0); return; }
     size_t n = 0;
-    while (n + 1 < sizeof diag_buf) {
-        ssize_t r = read(out_p[0], diag_buf + n, sizeof diag_buf - 1 - n);
+    while (n + 1 < 262144) {
+        ssize_t r = read(out_p[0], diag_buf + n, 262144 - 1 - n);
         if (r <= 0) break;
         n += (size_t)r;
     }
@@ -178,10 +680,10 @@ static void publish_diagnostics(Doc *d) {
     close(out_p[0]);
     waitpid(pid, NULL, 0);
 
-    char out[65536];
-    snprintf(out, sizeof out,
-             "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
-             "\"params\":{\"uri\":\"%s\",\"diagnostics\":[", d->uri);
+    Buf b = {0};
+    buf_adds(&b, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+    buf_json_str(&b, d->uri);
+    buf_adds(&b, ",\"diagnostics\":[");
 
     int first = 1;
     char *line = diag_buf;
@@ -190,30 +692,45 @@ static void publish_diagnostics(Doc *d) {
         if (nl) *nl = '\0';
         if (line[0] == '{') {
             int ln = json_get_int(line, "line");
-            int col = json_get_int(line, "col");
-            char msg[512] = {0};
+            int col = json_get_int(line, "column");
+            if (col < 0) col = json_get_int(line, "col");
+            int sev = 1;
+            char sevs[32] = {0};
+            if (json_get_str(line, "severity", sevs, sizeof sevs) && !strcmp(sevs, "warning"))
+                sev = 2;
+            char msg[1024] = {0};
             if (json_get_str(line, "message", msg, sizeof msg)) {
-                if (ln > 0) ln--;
+                if (ln > 0) ln--; else ln = 0;
                 if (col > 0) col--;
-                if (ln < 0) ln = 0;
-                if (col < 0) col = 0;
-                char emsg[1024], item[1280];
-                json_escape(msg, emsg, sizeof emsg);
-                snprintf(item, sizeof item,
-                         "%s{\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
-                         "\"end\":{\"line\":%d,\"character\":%d}},"
-                         "\"severity\":1,\"source\":\"wind\",\"message\":\"%s\"}",
-                         first ? "" : ",", ln, col, ln, col + 1, emsg);
-                strncat(out, item, sizeof out - strlen(out) - 1);
+                const char *ls = line_start_at(d->text, ln);
+                const char *le = strchr(ls, '\n');
+                size_t llen = le ? (size_t)(le - ls) : strlen(ls);
+                if ((size_t)col > llen) col = (int)llen;
+                const char *at = ls + col;
+                int start16 = col16(ls, at);
+                int end16 = start16 + 1;
+                if (at < ls + llen && is_ident((unsigned char)*at)) {
+                    const char *we = at;
+                    while (we < ls + llen && is_ident((unsigned char)*we)) we++;
+                    end16 = col16(ls, we);
+                }
+                buf_addf(&b, "%s{\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
+                             "\"end\":{\"line\":%d,\"character\":%d}},"
+                             "\"severity\":%d,\"source\":\"wind\",\"message\":",
+                         first ? "" : ",", ln, start16, ln, end16, sev);
+                buf_json_str(&b, msg);
+                buf_adds(&b, "}");
                 first = 0;
             }
         }
         line = nl ? nl + 1 : NULL;
     }
-    strncat(out, "]}}", sizeof out - strlen(out) - 1);
-    send_msg(out);
+    buf_adds(&b, "]}}");
+    free(diag_buf);
+    send_buf(&b);
 }
 
+/* ---------- completion ---------- */
 
 static void handle_completion(int id, Doc *d) {
     static const char *kw[] = {
@@ -221,232 +738,359 @@ static void handle_completion(int id, Doc *d) {
         "use ", "c.import <", "if ", "else ", "while ", "for ",
         "return ", "terminal.paste -> ", "time.sleep(", "time.now()"
     };
-    char out[32768];
-    snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
     int first = 1;
     for (size_t i = 0; i < sizeof kw / sizeof kw[0]; i++) {
-        char item[256];
-        snprintf(item, sizeof item, "%s{\"label\":\"%s\",\"kind\":14}", first ? "" : ",", kw[i]);
-        strncat(out, item, sizeof out - strlen(out) - 1);
+        buf_addf(&b, "%s{\"label\":\"%s\",\"kind\":14}", first ? "" : ",", kw[i]);
         first = 0;
     }
-    if (d && d->text) {
-        const char *p = d->text;
-        while ((p = strstr(p, "func.")) != NULL) {
-            p += 5;
-            char name[128];
-            size_t j = 0;
-            while (*p && (isalnum((unsigned char)*p) || *p == '_') && j + 1 < sizeof name)
-                name[j++] = *p++;
-            name[j] = '\0';
-            if (j > 0) {
-                char item[256];
-                snprintf(item, sizeof item, "%s{\"label\":\"%s\",\"kind\":3}", first ? "" : ",", name);
-                strncat(out, item, sizeof out - strlen(out) - 1);
-                first = 0;
+    /* Local symbols first, then the rest of the workspace. */
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < g_nsyms; i++) {
+            Sym *s = &g_syms[i];
+            int local = d && !strcmp(s->uri, d->uri);
+            if ((pass == 0) != local) continue;
+            /* Skip duplicates already emitted from another file in pass 1. */
+            int dup = 0;
+            if (!local) {
+                for (int j = 0; j < g_nsyms; j++)
+                    if (j != i && g_syms[j].kind == s->kind && !strcmp(g_syms[j].name, s->name) &&
+                        (d && !strcmp(g_syms[j].uri, d->uri))) { dup = 1; break; }
             }
+            if (dup) continue;
+            buf_addf(&b, "%s{\"label\":", first ? "" : ",");
+            buf_json_str(&b, s->name);
+            buf_addf(&b, ",\"kind\":%d,\"detail\":", s->kind == 3 ? 3 : 6);
+            buf_json_str(&b, s->sig);
+            buf_adds(&b, "}");
+            first = 0;
         }
     }
-    strncat(out, "]}", sizeof out - strlen(out) - 1);
-    send_msg(out);
+    buf_adds(&b, "]}");
+    send_buf(&b);
 }
 
-
-static size_t extract_word_at(const char *text, int line, int ch, char *word, size_t sz) {
-    const char *p = text;
-    int cur_l = 0;
-    while (*p && cur_l < line) {
-        if (*p == '\n') cur_l++;
-        p++;
-    }
-    const char *ls = p;
-    for (int i = 0; i < ch && *p && *p != '\n'; i++) p++;
-    while (p > ls && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) p--;
-    size_t wlen = 0;
-    while (*p && (isalnum((unsigned char)*p) || *p == '_') && wlen + 1 < sz)
-        word[wlen++] = *p++;
-    word[wlen] = '\0';
-    return wlen;
-}
+/* ---------- definition / hover ---------- */
 
 static void handle_definition(int id, Doc *d, int line, int ch) {
-    if (!d || !d->text) {
-        char out[128];
-        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
-        send_msg(out);
-        return;
-    }
     char word[128];
-    size_t wlen = extract_word_at(d->text, line, ch, word, sizeof word);
-
-    char pat[160];
-    snprintf(pat, sizeof pat, "func.%s(", word);
-    const char *found = wlen > 0 ? strstr(d->text, pat) : NULL;
-    if (!found) {
+    size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
+    Sym *s = wlen > 0 ? find_sym(word, d ? d->uri : NULL, 0) : NULL;
+    if (!s) {
         char out[128];
         snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
         send_msg(out);
         return;
     }
-    int fline = 0;
-    for (const char *q = d->text; q < found; q++)
-        if (*q == '\n') fline++;
-    char out[2048];
-    snprintf(out, sizeof out,
-             "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"uri\":\"%s\","
-             "\"range\":{\"start\":{\"line\":%d,\"character\":0},"
-             "\"end\":{\"line\":%d,\"character\":0}}}}",
-             id, d->uri, fline, fline);
-    send_msg(out);
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":", id);
+    buf_location(&b, s->uri, s->line, s->col, s->name_len);
+    buf_adds(&b, "}");
+    send_buf(&b);
 }
 
 static void handle_hover(int id, Doc *d, int line, int ch) {
-    if (!d || !d->text) {
-        char out[128];
-        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
-        send_msg(out);
-        return;
-    }
     char word[128];
-    size_t wlen = extract_word_at(d->text, line, ch, word, sizeof word);
-    if (wlen == 0) {
+    size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
+    Sym *s = wlen > 0 ? find_sym(word, d->uri, 0) : NULL;
+    if (!s) {
         char out[128];
         snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
         send_msg(out);
         return;
     }
-
-    char sig[512] = {0};
-    char pat[160];
-    snprintf(pat, sizeof pat, "func.%s(", word);
-    const char *found = strstr(d->text, pat);
-    if (found) {
-        size_t i = 0;
-        while (found[i] && found[i] != '\n' && found[i] != '{' && i + 1 < sizeof sig) {
-            sig[i] = found[i];
-            i++;
-        }
-        while (i > 0 && (sig[i - 1] == ' ' || sig[i - 1] == '\t' || sig[i - 1] == '\r')) i--;
-        sig[i] = '\0';
-    } else {
-        const char *p = d->text;
-        while ((p = strstr(p, "global ")) != NULL) {
-            const char *q = p + 7;
-            while (*q == ' ' || *q == '\t') q++;
-            const char *dot = strchr(q, '.');
-            const char *nl = strchr(q, '\n');
-            if (dot && (!nl || dot < nl)) {
-                const char *name = dot + 1;
-                if (!strncmp(name, word, wlen) &&
-                    !isalnum((unsigned char)name[wlen]) && name[wlen] != '_') {
-                    size_t i = 0;
-                    while (p[i] && p[i] != '\n' && p[i] != '\r' && i + 1 < sizeof sig) {
-                        sig[i] = p[i];
-                        i++;
-                    }
-                    sig[i] = '\0';
-                    break;
-                }
-            }
-            p += 7;
-        }
-    }
-
-    if (!sig[0]) {
-        char out[128];
-        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
-        send_msg(out);
-        return;
-    }
-
-    char esig[1024], out[1536];
-    json_escape(sig, esig, sizeof esig);
-    snprintf(out, sizeof out,
-             "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"contents\":{"
-             "\"kind\":\"markdown\",\"value\":\"```wind\\n%s\\n```\"}}}",
-             id, esig);
-    send_msg(out);
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":", id);
+    char md[1024];
+    snprintf(md, sizeof md, "```wind\n%s\n```", s->sig);
+    buf_json_str(&b, md);
+    buf_adds(&b, "}}}");
+    send_buf(&b);
 }
 
+/* ---------- document symbols ---------- */
+
 static void handle_document_symbol(int id, Doc *d) {
-    char out[65536];
-    snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
-    if (d && d->text) {
-        int first = 1;
-        int ln = 0;
-        const char *line_start = d->text;
-        while (line_start && *line_start) {
-            const char *nl = strchr(line_start, '\n');
-            size_t llen = nl ? (size_t)(nl - line_start) : strlen(line_start);
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
+    int first = 1;
+    char *disk = NULL;
+    if (d && !d->text) disk = read_whole_file(d->path);
+    if (d && (d->text || disk)) {
+        const char *text = d->text ? d->text : disk;
+        /* Parse this buffer alone: temporarily collect symbols via a scan. */
+        int before = g_nsyms;
+        parse_syms(d->uri, text);
+        for (int i = before; i < g_nsyms; i++) {
+            Sym *s = &g_syms[i];
+            buf_addf(&b, "%s{\"name\":", first ? "" : ",");
+            buf_json_str(&b, s->name);
+            buf_addf(&b, ",\"detail\":");
+            buf_json_str(&b, s->sig);
+            buf_addf(&b, ",\"kind\":%d,\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
+                         "\"end\":{\"line\":%d,\"character\":%d}},"
+                         "\"selectionRange\":{\"start\":{\"line\":%d,\"character\":%d},"
+                         "\"end\":{\"line\":%d,\"character\":%d}}}",
+                     s->kind == 3 ? 12 : 13,
+                     s->line, s->col, s->line, s->col + s->name_len,
+                     s->line, s->col, s->line, s->col + s->name_len);
+            first = 0;
+        }
+        g_nsyms = before; /* discard temporary parse */
+    }
+    free(disk);
+    buf_adds(&b, "]}");
+    send_buf(&b);
+}
 
-            const char *p = line_start;
-            while (p < line_start + llen) {
-                const char *f = strstr(p, "func.");
-                if (f && f < line_start + llen) {
-                    const char *np = f + 5;
-                    char name[128];
-                    size_t j = 0;
-                    while (np < line_start + llen && (isalnum((unsigned char)*np) || *np == '_') && j + 1 < sizeof name)
-                        name[j++] = *np++;
-                    name[j] = '\0';
-                    if (j > 0) {
-                        int col = (int)(f - line_start);
-                        int ecol = col + 5 + (int)j;
-                        char item[512];
-                        snprintf(item, sizeof item,
-                                 "%s{\"name\":\"%s\",\"kind\":12,"
-                                 "\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},"
-                                 "\"selectionRange\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}}}",
-                                 first ? "" : ",", name, ln, col, ln, ecol, ln, col, ln, ecol);
-                        strncat(out, item, sizeof out - strlen(out) - 1);
-                        first = 0;
+/* ---------- occurrences: references and rename ---------- */
+
+typedef struct {
+    int line, col16, len16;
+} Occ;
+
+static int collect_occurrences(const char *text, const char *word, Occ *out, int max) {
+    int count = 0;
+    if (!text || !word || !word[0]) return 0;
+    size_t wl = strlen(word);
+    for (const char *p = text; (p = strstr(p, word)) != NULL; p += wl) {
+        if (p > text && is_ident((unsigned char)p[-1])) continue;
+        if (is_ident((unsigned char)p[wl])) continue;
+        if (count >= max) break;
+        int ln, ch;
+        offset_to_pos(text, (size_t)(p - text), &ln, &ch);
+        out[count].line = ln;
+        out[count].col16 = ch;
+        out[count].len16 = (int)wl; /* identifiers are ASCII */
+        count++;
+    }
+    return count;
+}
+
+static void handle_references(int id, Doc *d, int line, int ch, int include_decl) {
+    char word[128];
+    size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
+    if (wlen == 0) {
+        char out[128];
+        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[]}", id);
+        send_msg(out);
+        return;
+    }
+    /* Find declaration positions for the exclude-declaration case. */
+    Sym *decls[64];
+    int ndecl = 0;
+    for (int i = 0; i < g_nsyms && ndecl < 64; i++)
+        if (!strcmp(g_syms[i].name, word)) decls[ndecl++] = &g_syms[i];
+
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
+    int first = 1;
+    Occ occ[4096];
+    for (int fi = 0; fi < g_nfiles; fi++) {
+        int n = collect_occurrences(g_files[fi].text, word, occ, 4096);
+        for (int i = 0; i < n; i++) {
+            if (!include_decl) {
+                int is_decl = 0;
+                for (int k = 0; k < ndecl; k++)
+                    if (!strcmp(decls[k]->uri, g_files[fi].uri) &&
+                        decls[k]->line == occ[i].line && decls[k]->col == occ[i].col16) {
+                        is_decl = 1;
+                        break;
                     }
-                    p = np;
-                } else {
-                    break;
-                }
+                if (is_decl) continue;
             }
-
-            p = line_start;
-            while (p < line_start + llen) {
-                const char *g = strstr(p, "global ");
-                if (g && g < line_start + llen) {
-                    const char *q = g + 7;
-                    while (q < line_start + llen && (*q == ' ' || *q == '\t')) q++;
-                    while (q < line_start + llen && (isalnum((unsigned char)*q) || *q == '_')) q++;
-                    if (q < line_start + llen && *q == '.') {
-                        q++;
-                        char name[128];
-                        size_t j = 0;
-                        while (q < line_start + llen && (isalnum((unsigned char)*q) || *q == '_') && j + 1 < sizeof name)
-                            name[j++] = *q++;
-                        name[j] = '\0';
-                        if (j > 0) {
-                            int col = (int)(g - line_start);
-                            int ecol = (int)(q - line_start);
-                            char item[512];
-                            snprintf(item, sizeof item,
-                                     "%s{\"name\":\"%s\",\"kind\":13,"
-                                     "\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},"
-                                     "\"selectionRange\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}}}",
-                                     first ? "" : ",", name, ln, col, ln, ecol, ln, col, ln, ecol);
-                            strncat(out, item, sizeof out - strlen(out) - 1);
-                            first = 0;
-                        }
-                    }
-                    p = g + 7;
-                } else {
-                    break;
-                }
-            }
-
-            if (!nl) break;
-            line_start = nl + 1;
-            ln++;
+            buf_adds(&b, first ? "" : ",");
+            buf_location(&b, g_files[fi].uri, occ[i].line, occ[i].col16, occ[i].len16);
+            first = 0;
         }
     }
-    strncat(out, "]}", sizeof out - strlen(out) - 1);
-    send_msg(out);
+    buf_adds(&b, "]}");
+    send_buf(&b);
+}
+
+static int valid_ident(const char *s) {
+    if (!s || !s[0] || !(isalpha((unsigned char)s[0]) || s[0] == '_')) return 0;
+    for (const char *p = s + 1; *p; p++)
+        if (!is_ident((unsigned char)*p)) return 0;
+    return 1;
+}
+
+static void handle_rename(int id, Doc *d, int line, int ch, const char *new_name) {
+    char word[128];
+    size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
+    if (wlen == 0 || !valid_ident(new_name) || find_sym(word, NULL, 0) == NULL) {
+        char out[256];
+        if (wlen > 0 && find_sym(word, NULL, 0) && !valid_ident(new_name))
+            snprintf(out, sizeof out,
+                     "{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32602,\"message\":\"invalid identifier\"}}", id);
+        else
+            snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        send_msg(out);
+        return;
+    }
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"changes\":{", id);
+    int first_file = 1;
+    Occ occ[4096];
+    for (int fi = 0; fi < g_nfiles; fi++) {
+        int n = collect_occurrences(g_files[fi].text, word, occ, 4096);
+        if (n == 0) continue;
+        buf_adds(&b, first_file ? "" : ",");
+        buf_json_str(&b, g_files[fi].uri);
+        buf_adds(&b, ":[");
+        for (int i = 0; i < n; i++) {
+            buf_addf(&b, "%s{\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
+                         "\"end\":{\"line\":%d,\"character\":%d}},\"newText\":",
+                     i ? "," : "", occ[i].line, occ[i].col16,
+                     occ[i].line, occ[i].col16 + occ[i].len16);
+            buf_json_str(&b, new_name);
+            buf_adds(&b, "}");
+        }
+        buf_adds(&b, "]");
+        first_file = 0;
+    }
+    buf_adds(&b, "}}}");
+    send_buf(&b);
+}
+
+/* ---------- signature help ---------- */
+
+static void handle_signature_help(int id, Doc *d, int line, int ch) {
+    char fn[128] = {0};
+    int active = 0;
+    const char *open = NULL;
+    if (d && d->text) {
+        const char *cur = pos_to_ptr(d->text, line, ch);
+        const char *p = cur;
+        int depth = 0;
+        int in_str = 0;
+        while (p > d->text) {
+            p--;
+            if (in_str) {
+                if (*p == '"') {
+                    int bs = 0;
+                    const char *t = p;
+                    while (t > d->text && t[-1] == '\\') { bs++; t--; }
+                    if (bs % 2 == 0) in_str = 0;
+                }
+                continue;
+            }
+            if (*p == '"') in_str = 1;
+            else if (*p == ')') depth++;
+            else if (*p == '(') {
+                if (depth == 0) { open = p; break; }
+                depth--;
+            }
+        }
+        if (open) {
+            /* Count top-level commas between '(' and the cursor. */
+            const char *q = open + 1;
+            int d2 = 0, in_str = 0, esc = 0;
+            for (; q < cur; q++) {
+                char c = *q;
+                if (in_str) {
+                    if (esc) esc = 0;
+                    else if (c == '\\') esc = 1;
+                    else if (c == '"') in_str = 0;
+                } else if (c == '"') in_str = 1;
+                else if (c == '(' || c == '[') d2++;
+                else if (c == ')' || c == ']') d2--;
+                else if (c == ',' && d2 == 0) active++;
+            }
+            /* Identifier before the opening paren. */
+            const char *e = open;
+            while (e > d->text && (e[-1] == ' ' || e[-1] == '\t')) e--;
+            const char *s = e;
+            while (s > d->text && is_ident((unsigned char)s[-1])) s--;
+            size_t fl = (size_t)(e - s);
+            if (fl > 0 && fl < sizeof fn) {
+                memcpy(fn, s, fl);
+                fn[fl] = '\0';
+            }
+        }
+    }
+    Sym *sym = fn[0] ? find_sym(fn, d ? d->uri : NULL, 3) : NULL;
+    if (!sym) {
+        char out[128];
+        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        send_msg(out);
+        return;
+    }
+
+    /* Parameters between the first '(' and its matching ')'. */
+    const char *lp = strchr(sym->sig, '(');
+    const char *rp = lp ? strrchr(sym->sig, ')') : NULL;
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"signatures\":[{\"label\":", id);
+    buf_json_str(&b, sym->sig);
+    buf_adds(&b, ",\"parameters\":[");
+    int pcount = 0;
+    if (lp && rp && rp > lp) {
+        const char *s = lp + 1;
+        int depth = 0;
+        for (const char *q = lp + 1; q <= rp; q++) {
+            if (q == rp || (*q == ',' && depth == 0)) {
+                const char *a = s, *e = q;
+                while (a < e && (*a == ' ' || *a == '\t')) a++;
+                while (e > a && (e[-1] == ' ' || e[-1] == '\t')) e--;
+                if (e > a) {
+                    buf_adds(&b, pcount ? ",{\"label\":" : "{\"label\":");
+                    char tmp[256];
+                    size_t tl = (size_t)(e - a);
+                    if (tl >= sizeof tmp) tl = sizeof tmp - 1;
+                    memcpy(tmp, a, tl);
+                    tmp[tl] = '\0';
+                    buf_json_str(&b, tmp);
+                    buf_adds(&b, "}");
+                    pcount++;
+                }
+                s = q + 1;
+            } else if (*q == '(' || *q == '[' || *q == '{') depth++;
+            else if (*q == ')' || *q == ']' || *q == '}') depth--;
+        }
+    }
+    if (active >= pcount) active = pcount > 0 ? pcount - 1 : 0;
+    buf_addf(&b, "]}],\"activeSignature\":0,\"activeParameter\":%d}}", active);
+    send_buf(&b);
+}
+
+/* ---------- workspace symbols ---------- */
+
+static void handle_workspace_symbol(int id, const char *query) {
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
+    int first = 1;
+    int emitted = 0;
+    for (int i = 0; i < g_nsyms && emitted < 300; i++) {
+        Sym *s = &g_syms[i];
+        if (query && query[0] && !strcasestr(s->name, query)) continue;
+        if (!first) buf_adds(&b, ",");
+        buf_adds(&b, "{\"name\":");
+        buf_json_str(&b, s->name);
+        buf_addf(&b, ",\"kind\":%d,\"location\":", s->kind == 3 ? 12 : 13);
+        buf_location(&b, s->uri, s->line, s->col, s->name_len);
+        buf_adds(&b, "}");
+        first = 0;
+        emitted++;
+    }
+    buf_adds(&b, "]}");
+    send_buf(&b);
+}
+
+/* ---------- dispatch ---------- */
+
+static void handle_doc_change(Doc *d, const char *uri, const char *msg, int is_save) {
+    if (!d) return;
+    char *txt = json_get_str_alloc(msg, "text");
+    if (txt) {
+        free(d->text);
+        d->text = txt;
+    }
+    if (d->text) {
+        index_upsert(uri, d->path, d->text);
+        if (is_save || txt) publish_diagnostics(d);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -458,14 +1102,28 @@ int main(int argc, char **argv) {
         int id = json_get_int(msg, "id");
 
         if (!strcmp(method, "initialize")) {
+            char root_uri[1024] = {0}, root_path[1024] = {0};
+            int has_root_uri = json_get_str(msg, "rootUri", root_uri, sizeof root_uri);
+            int has_root_path = json_get_str(msg, "rootPath", root_path, sizeof root_path);
+            if (has_root_uri && root_uri[0]) {
+                snprintf(g_root, sizeof g_root, "%s",
+                         !strncmp(root_uri, "file://", 7) ? root_uri + 7 : root_uri);
+            } else if (has_root_path && root_path[0]) {
+                snprintf(g_root, sizeof g_root, "%s", root_path);
+            }
+            if (g_root[0]) index_build(g_root);
             char out[1024];
             snprintf(out, sizeof out,
                      "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"capabilities\":{"
-                     "\"textDocumentSync\":1,"
-                     "\"completionProvider\":{\"triggerCharacters\":[\".\"]},"
+                     "\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":false}},"
+                     "\"completionProvider\":{\"triggerCharacters\":[\".\",\"(\"]},"
                      "\"definitionProvider\":true,"
+                     "\"referencesProvider\":true,"
+                     "\"renameProvider\":true,"
                      "\"hoverProvider\":true,"
-                     "\"documentSymbolProvider\":true}}}", id);
+                     "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},"
+                     "\"documentSymbolProvider\":true,"
+                     "\"workspaceSymbolProvider\":true}}}", id);
             send_msg(out);
         } else if (!strcmp(method, "shutdown")) {
             char out[128];
@@ -474,19 +1132,35 @@ int main(int argc, char **argv) {
         } else if (!strcmp(method, "exit")) {
             free(msg);
             break;
-        } else if (!strcmp(method, "textDocument/didOpen") ||
-                   !strcmp(method, "textDocument/didChange") ||
-                   !strcmp(method, "textDocument/didSave")) {
+        } else if (!strcmp(method, "textDocument/didOpen")) {
             char uri[1024] = {0};
             if (json_get_str(msg, "uri", uri, sizeof uri)) {
                 Doc *d = find_or_add_doc(uri);
-                char *txt = json_get_str_alloc(msg, "text");
-                if (d && txt) {
+                if (d) {
+                    free(d->text);
+                    d->text = NULL;
+                    handle_doc_change(d, uri, msg, 0);
+                }
+            }
+        } else if (!strcmp(method, "textDocument/didChange")) {
+            char uri[1024] = {0};
+            if (json_get_str(msg, "uri", uri, sizeof uri))
+                handle_doc_change(find_or_add_doc(uri), uri, msg, 0);
+        } else if (!strcmp(method, "textDocument/didSave")) {
+            char uri[1024] = {0};
+            if (json_get_str(msg, "uri", uri, sizeof uri))
+                handle_doc_change(find_or_add_doc(uri), uri, msg, 1);
+        } else if (!strcmp(method, "textDocument/didClose")) {
+            char uri[1024] = {0};
+            if (json_get_str(msg, "uri", uri, sizeof uri)) {
+                Doc *d = find_doc(uri);
+                if (d) {
+                    /* Fall back to the on-disk content if it exists. */
+                    char *txt = read_whole_file(d->path);
                     free(d->text);
                     d->text = txt;
-                    publish_diagnostics(d);
-                } else {
-                    free(txt);
+                    if (txt) index_upsert(uri, d->path, txt);
+                    else index_drop_uri(uri);
                 }
             }
         } else if (!strcmp(method, "textDocument/completion")) {
@@ -496,19 +1170,45 @@ int main(int argc, char **argv) {
         } else if (!strcmp(method, "textDocument/definition")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            int line = json_get_int(msg, "line");
-            int ch = json_get_int(msg, "character");
-            handle_definition(id, find_or_add_doc(uri), line, ch);
+            handle_definition(id, find_or_add_doc(uri),
+                              json_get_int(msg, "line"), json_get_int(msg, "character"));
         } else if (!strcmp(method, "textDocument/hover")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            int line = json_get_int(msg, "line");
-            int ch = json_get_int(msg, "character");
-            handle_hover(id, find_or_add_doc(uri), line, ch);
+            handle_hover(id, find_or_add_doc(uri),
+                         json_get_int(msg, "line"), json_get_int(msg, "character"));
+        } else if (!strcmp(method, "textDocument/signatureHelp")) {
+            char uri[1024] = {0};
+            json_get_str(msg, "uri", uri, sizeof uri);
+            handle_signature_help(id, find_or_add_doc(uri),
+                                  json_get_int(msg, "line"), json_get_int(msg, "character"));
         } else if (!strcmp(method, "textDocument/documentSymbol")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
             handle_document_symbol(id, find_or_add_doc(uri));
+        } else if (!strcmp(method, "textDocument/references")) {
+            char uri[1024] = {0};
+            json_get_str(msg, "uri", uri, sizeof uri);
+            int inc = json_get_bool(msg, "includeDeclaration");
+            if (inc < 0) inc = 1;
+            handle_references(id, find_or_add_doc(uri),
+                              json_get_int(msg, "line"), json_get_int(msg, "character"), inc);
+        } else if (!strcmp(method, "textDocument/rename")) {
+            char uri[1024] = {0}, newname[128] = {0};
+            json_get_str(msg, "uri", uri, sizeof uri);
+            json_get_str(msg, "newName", newname, sizeof newname);
+            handle_rename(id, find_or_add_doc(uri),
+                          json_get_int(msg, "line"), json_get_int(msg, "character"), newname);
+        } else if (!strcmp(method, "workspace/symbol")) {
+            char query[256] = {0};
+            json_get_str(msg, "query", query, sizeof query);
+            handle_workspace_symbol(id, query);
+        } else if (id >= 0) {
+            char out[256];
+            snprintf(out, sizeof out,
+                     "{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}",
+                     id);
+            send_msg(out);
         }
         free(msg);
     }
