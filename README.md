@@ -53,4 +53,3 @@ console.print(job.join())
 
 > [!NOTE]
 > Экспериментальный проект, может работать не стабильно.
-> created by gemini
