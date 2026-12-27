@@ -2,9 +2,18 @@
   "scopeName": "source.wind",
   "patterns": [
     { "name": "comment.line.double-slash.wind", "match": "//.*$" },
-    { "name": "string.quoted.double.wind", "begin": "\"", "end": "\"" },
-    { "name": "keyword.control.wind", "match": "\\b(func|global|use|if|else|while|for|in|return|break|continue|true|false)\\b" },
-    { "name": "storage.type.wind", "match": "\\b(int|str|frac|bool|void)\\b" },
+    { "name": "comment.block.wind", "begin": "/\\*", "end": "\\*/" },
+    {
+      "name": "string.quoted.double.wind", "begin": "\"", "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.wind", "match": "\\\\." },
+        { "name": "meta.interpolation.wind", "begin": "\\$\\{", "end": "\\}", "patterns": [{ "include": "$self" }] }
+      ]
+    },
+    { "name": "keyword.control.wind", "match": "\\b(func|global|var|const|use|take|from|as|if|else|while|repeat|loop|for|in|return|break|continue|try|catch|throw|defer|on|worker|with|lock|struct|class|interface|constructor|self|super|public|private|protected|static|abstract|override|export|extern)\\b" },
+    { "name": "constant.language.wind", "match": "\\b(true|false)\\b" },
+    { "name": "storage.type.wind", "match": "\\b(int|str|frac|bool|void|i32|u32|u8|list|array|dict|Channel|Atomic|Mutex|Condvar|unique|borrow|borrow_mut|frozen)\\b" },
+    { "name": "support.function.wind", "match": "\\b(thread|console|time|freeze|move)\\b(?=\\s*[.(])" },
     { "name": "constant.numeric.wind", "match": "\\b[0-9]+(\\.[0-9]+)?\\b" }
   ]
 }

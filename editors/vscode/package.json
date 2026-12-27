@@ -7,6 +7,7 @@
   "categories": ["Programming Languages"],
   "activationEvents": ["onLanguage:wind"],
   "main": "./extension.js",
+  "dependencies": { "vscode-languageclient": "^8.1.0" },
   "contributes": {
     "languages": [{
       "id": "wind",

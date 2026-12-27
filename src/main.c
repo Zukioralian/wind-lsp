@@ -27,7 +27,7 @@ typedef struct {
     int  line;      /* 0-based */
     int  col;       /* UTF-16 units from line start */
     int  name_len;  /* bytes, ASCII identifiers only */
-    int  kind;      /* 3 = function, 6 = variable */
+    int  kind;      /* LSP CompletionItemKind */
 } Sym;
 
 typedef struct {
@@ -452,63 +452,77 @@ static void add_sym(int kind, const char *name, size_t name_len, const char *uri
     s->kind = kind;
 }
 
-/* Parse function and global declarations from a buffer. */
+static int symbol_kind(int completion_kind) {
+    switch (completion_kind) {
+        case 3: return 12;  /* function */
+        case 7: return 5;   /* class */
+        case 8: return 11;  /* interface */
+        case 22: return 23; /* struct */
+        default: return 13; /* variable */
+    }
+}
+
+/* The last identifier before '=' is the name, even in
+   global Channel<unique<int.list>>.messages or global var messages. */
+static const char *global_name(const char *p) {
+    const char *end = p + strcspn(p, "=\r\n/}");
+    while (end > p && isspace((unsigned char)end[-1])) end--;
+    if (end > p && end[-1] == ']') {
+        while (end > p && end[-1] != '[') end--;
+        if (end > p) end--;
+    }
+    const char *name = end;
+    while (name > p && is_ident((unsigned char)name[-1])) name--;
+    return name > p && name < end ? name : NULL;
+}
+
 static void parse_syms(const char *uri, const char *text) {
     if (!text) return;
-    int ln = 0;
+    int ln = 0, block_comment = 0;
     for (const char *ls = text; *ls; ln++) {
-        const char *nl = strchr(ls, '\n');
-        const char *le = nl ? nl : ls + strlen(ls);
-        const char *p = ls;
-        while (p < le && (*p == ' ' || *p == '\t')) p++;
-        int is_comment = (p + 1 < le && p[0] == '/' && p[1] == '/');
-        if (!is_comment) {
-            for (const char *q = ls; q < le; q++) {
-                if (q + 5 <= le && !strncmp(q, "func.", 5)) {
-                    const char *n = q + 5;
-                    const char *ne = n;
-                    while (ne < le && is_ident((unsigned char)*ne)) ne++;
-                    if (ne > n) {
-                        const char *se = le;
-                        for (const char *r = q; r < le; r++)
-                            if (*r == '{') { se = r; break; }
-                        while (se > q && (se[-1] == ' ' || se[-1] == '\t' || se[-1] == '\r')) se--;
-                        char sig[512];
-                        size_t sl = (size_t)(se - q);
-                        if (sl >= sizeof sig) sl = sizeof sig - 1;
-                        memcpy(sig, q, sl);
-                        sig[sl] = '\0';
-                        add_sym(3, n, (size_t)(ne - n), uri, ln, col16(ls, n), sig);
-                        q = ne - 1;
-                    }
-                } else if (q + 6 <= le && !strncmp(q, "global", 6) &&
-                           (q == ls || !is_ident((unsigned char)q[-1]))) {
-                    const char *r = q + 6;
-                    if (r < le && (*r == ' ' || *r == '\t')) {
-                        while (r < le && (*r == ' ' || *r == '\t')) r++;
-                        while (r < le && is_ident((unsigned char)*r)) r++;
-                        if (r < le && *r == '.' && r + 1 < le && is_ident((unsigned char)r[1])) {
-                            const char *n = r + 1;
-                            const char *ne = n;
-                            while (ne < le && is_ident((unsigned char)*ne)) ne++;
-                            const char *se = le;
-                            for (const char *x = q; x < le; x++)
-                                if ((x[0] == '/' && x + 1 < le && x[1] == '/') || *x == '=') { se = x; break; }
-                            while (se > q && (se[-1] == ' ' || se[-1] == '\t' || se[-1] == '\r')) se--;
-                            char sig[512];
-                            size_t sl = (size_t)(se - q);
-                            if (sl >= sizeof sig) sl = sizeof sig - 1;
-                            memcpy(sig, q, sl);
-                            sig[sl] = '\0';
-                            add_sym(6, n, (size_t)(ne - n), uri, ln, col16(ls, n), sig);
-                            q = ne - 1;
-                        }
-                    }
-                }
+        const char *le = ls + strcspn(ls, "\n");
+        for (const char *q = ls; q < le; q++) {
+            if (block_comment) {
+                if (!strncmp(q, "*/", 2)) { block_comment = 0; q++; }
+                continue;
             }
+            if (!strncmp(q, "//", 2)) break;
+            if (!strncmp(q, "/*", 2)) { block_comment = 1; q++; continue; }
+            if (*q == '"') {
+                while (++q < le && *q != '"')
+                    if (*q == '\\' && q + 1 < le) q++;
+                if (q == le) break;
+                continue;
+            }
+            if (q > ls && (is_ident((unsigned char)q[-1]) || q[-1] == '.')) continue;
+            int kind;
+            const char *name;
+            const char *decl = q;
+            if (!strncmp(q, "worker", 6) && isblank((unsigned char)q[6]))
+                decl = q + 6 + strspn(q + 6, " \t");
+            if (!strncmp(decl, "func.", 5)) { kind = 3; name = decl + 5; }
+            else if (!strncmp(q, "class.", 6)) { kind = 7; name = q + 6; }
+            else if (!strncmp(q, "interface.", 10)) { kind = 8; name = q + 10; }
+            else if (!strncmp(q, "struct.", 7)) { kind = 22; name = q + 7; }
+            else if (!strncmp(q, "global", 6) && isblank((unsigned char)q[6])) {
+                kind = 6;
+                name = global_name(q + 6 + strspn(q + 6, " \t"));
+            } else continue;
+            if (!name || !is_ident((unsigned char)*name)) continue;
+            const char *end = name;
+            while (is_ident((unsigned char)*end)) end++;
+            const char *se = kind == 6 ? end : end + strcspn(end, "{\r\n/");
+            while (se > end && isblank((unsigned char)se[-1])) se--;
+            char sig[512];
+            size_t len = (size_t)(se - q);
+            if (len >= sizeof sig) len = sizeof sig - 1;
+            memcpy(sig, q, len);
+            sig[len] = '\0';
+            add_sym(kind, name, (size_t)(end - name), uri, ln, col16(ls, name), sig);
+            q = end - 1;
         }
-        if (!nl) break;
-        ls = nl + 1;
+        if (!*le) break;
+        ls = le + 1;
     }
 }
 
@@ -691,9 +705,13 @@ static void publish_diagnostics(Doc *d) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = '\0';
         if (line[0] == '{') {
-            int ln = json_get_int(line, "line");
-            int col = json_get_int(line, "column");
-            if (col < 0) col = json_get_int(line, "col");
+            const char *range = json_find_key(line, "range");
+            if (!range) range = line;
+            int ln = json_get_int(range, "line");
+            int col = json_get_int(range, "column");
+            if (col < 0) col = json_get_int(range, "col");
+            int end_line = json_get_int(range, "endLine");
+            int end_col = json_get_int(range, "endColumn");
             int sev = 1;
             char sevs[32] = {0};
             if (json_get_str(line, "severity", sevs, sizeof sevs) && !strcmp(sevs, "warning"))
@@ -701,24 +719,39 @@ static void publish_diagnostics(Doc *d) {
             char msg[1024] = {0};
             if (json_get_str(line, "message", msg, sizeof msg)) {
                 if (ln > 0) ln--; else ln = 0;
-                if (col > 0) col--;
+                col = col > 0 ? col - 1 : 0;
                 const char *ls = line_start_at(d->text, ln);
-                const char *le = strchr(ls, '\n');
-                size_t llen = le ? (size_t)(le - ls) : strlen(ls);
-                if ((size_t)col > llen) col = (int)llen;
-                const char *at = ls + col;
+                size_t len = strcspn(ls, "\r\n");
+                const char *at = ls + ((size_t)col > len ? len : (size_t)col);
                 int start16 = col16(ls, at);
-                int end16 = start16 + 1;
-                if (at < ls + llen && is_ident((unsigned char)*at)) {
+                int end16;
+                /* Wind uses one-based UTF-8 byte columns, exclusive end.
+                   A zero end means the compiler supplied only a location. */
+                if (end_line > ln && end_col > 0) {
+                    end_line--;
+                    end_col--;
+                    const char *es = line_start_at(d->text, end_line);
+                    size_t elen = strcspn(es, "\r\n");
+                    if ((size_t)end_col > elen) end_col = (int)elen;
+                    end16 = col16(es, es + end_col);
+                    if (end_line == ln && end16 < start16) end16 = start16;
+                } else {
+                    end_line = ln;
                     const char *we = at;
-                    while (we < ls + llen && is_ident((unsigned char)*we)) we++;
+                    while (is_ident((unsigned char)*we)) we++;
+                    if (we == at && at < ls + len) we++;
                     end16 = col16(ls, we);
                 }
                 buf_addf(&b, "%s{\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
                              "\"end\":{\"line\":%d,\"character\":%d}},"
                              "\"severity\":%d,\"source\":\"wind\",\"message\":",
-                         first ? "" : ",", ln, start16, ln, end16, sev);
+                         first ? "" : ",", ln, start16, end_line, end16, sev);
                 buf_json_str(&b, msg);
+                char code[32];
+                if (json_get_str(line, "code", code, sizeof code)) {
+                    buf_adds(&b, ",\"code\":");
+                    buf_json_str(&b, code);
+                }
                 buf_adds(&b, "}");
                 first = 0;
             }
@@ -732,18 +765,58 @@ static void publish_diagnostics(Doc *d) {
 
 /* ---------- completion ---------- */
 
-static void handle_completion(int id, Doc *d) {
+static void handle_completion(int id, Doc *d, int line, int ch) {
     static const char *kw[] = {
-        "func.", "global ", "int.", "str.", "frac.", "bool.",
-        "use ", "c.import <", "if ", "else ", "while ", "for ",
-        "return ", "terminal.paste -> ", "time.sleep(", "time.now()"
+        "func.", "worker func.", "global ", "var ", "const ", "int.", "str.", "frac.", "bool.",
+        "i32.", "u32.", "u8.", "void", "true", "false", "int.list.", "str.list.", "dict[",
+        "use ", "take ", "from ", "if ", "else ", "while ", "for ", "in ", "repeat ",
+        "loop ", "break", "continue", "return ", "try ", "catch ", "throw ", "defer ",
+        "defer.func ", "struct.", "class.", "interface.", "constructor(", "self.", "super.",
+        "public ", "private ", "protected ", "static ", "abstract ", "override ",
+        "export func.", "extern func.", "with lock ", "as ",
+        "Channel<", "Atomic<", "Mutex<", "Condvar", "unique<", "borrow<", "borrow_mut<",
+        "frozen<", "move(", "freeze(", "thread.spawn(", "thread.channel(", "thread.atomic(",
+        "thread.mutex(", "thread.condvar()", "thread.current_id()", "thread.cpu_count()",
+        "thread.yield()", "thread.stop_requested()", "console.print(", "console.write(",
+        "console.error(", "console.flush()", "console.clear()", "console.input(",
+        "time.sleep(", "time.now()"
     };
+    static const char *methods[] = {
+        "join()", "request_stop()", "is_finished()", "send(", "try_send(", "recv()",
+        "try_recv(", "close()", "load()", "store(", "exchange(", "compare_exchange(",
+        "recover(", "wait()", "notify_one()", "notify_all()"
+    };
+    /* Complete a namespace even if the user has typed part of the method. */
+    const char *receiver = NULL;
+    size_t prefix = 0;
+    if (d && d->text && line >= 0 && ch >= 0) {
+        const char *p = pos_to_ptr(d->text, line, ch);
+        while (p > d->text && is_ident((unsigned char)p[-1])) p--;
+        if (p > d->text && p[-1] == '.') {
+            receiver = p - 1;
+            while (receiver > d->text && is_ident((unsigned char)receiver[-1])) receiver--;
+            prefix = (size_t)(p - receiver);
+        }
+    }
     Buf b = {0};
     buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
     int first = 1;
     for (size_t i = 0; i < sizeof kw / sizeof kw[0]; i++) {
-        buf_addf(&b, "%s{\"label\":\"%s\",\"kind\":14}", first ? "" : ",", kw[i]);
+        if (prefix && (strncmp(kw[i], receiver, prefix) || !kw[i][prefix])) continue;
+        buf_addf(&b, "%s{\"label\":\"%s\",\"kind\":%d}", first ? "" : ",",
+                 kw[i] + prefix, prefix ? 2 : 14);
         first = 0;
+    }
+    if (prefix && !first) {
+        buf_adds(&b, "]}");
+        send_buf(&b);
+        return;
+    }
+    if (prefix) {
+        for (size_t i = 0; i < sizeof methods / sizeof methods[0]; i++) {
+            buf_addf(&b, "%s{\"label\":\"%s\",\"kind\":2}", first ? "" : ",", methods[i]);
+            first = 0;
+        }
     }
     /* Local symbols first, then the rest of the workspace. */
     for (int pass = 0; pass < 2; pass++) {
@@ -761,7 +834,7 @@ static void handle_completion(int id, Doc *d) {
             if (dup) continue;
             buf_addf(&b, "%s{\"label\":", first ? "" : ",");
             buf_json_str(&b, s->name);
-            buf_addf(&b, ",\"kind\":%d,\"detail\":", s->kind == 3 ? 3 : 6);
+            buf_addf(&b, ",\"kind\":%d,\"detail\":", s->kind);
             buf_json_str(&b, s->sig);
             buf_adds(&b, "}");
             first = 0;
@@ -832,7 +905,7 @@ static void handle_document_symbol(int id, Doc *d) {
                          "\"end\":{\"line\":%d,\"character\":%d}},"
                          "\"selectionRange\":{\"start\":{\"line\":%d,\"character\":%d},"
                          "\"end\":{\"line\":%d,\"character\":%d}}}",
-                     s->kind == 3 ? 12 : 13,
+                     symbol_kind(s->kind),
                      s->line, s->col, s->line, s->col + s->name_len,
                      s->line, s->col, s->line, s->col + s->name_len);
             first = 0;
@@ -1068,7 +1141,7 @@ static void handle_workspace_symbol(int id, const char *query) {
         if (!first) buf_adds(&b, ",");
         buf_adds(&b, "{\"name\":");
         buf_json_str(&b, s->name);
-        buf_addf(&b, ",\"kind\":%d,\"location\":", s->kind == 3 ? 12 : 13);
+        buf_addf(&b, ",\"kind\":%d,\"location\":", symbol_kind(s->kind));
         buf_location(&b, s->uri, s->line, s->col, s->name_len);
         buf_adds(&b, "}");
         first = 0;
@@ -1166,7 +1239,8 @@ int main(int argc, char **argv) {
         } else if (!strcmp(method, "textDocument/completion")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            handle_completion(id, find_or_add_doc(uri));
+            handle_completion(id, find_or_add_doc(uri),
+                              json_get_int(msg, "line"), json_get_int(msg, "character"));
         } else if (!strcmp(method, "textDocument/definition")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);

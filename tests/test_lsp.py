@@ -4,14 +4,49 @@ definition, hover, completion, symbols, references, rename, signature help,
 diagnostics."""
 import json
 import os
+from pathlib import Path
+import re
 import shutil
+import xml.etree.ElementTree as ET
 import subprocess
 import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LSP = os.path.join(HERE, "..", "wind-lsp")
-WIND = os.path.abspath(os.path.join(HERE, "..", "..", "bin", "wind"))
+WIND = os.environ.get("WIND", os.path.abspath(os.path.join(HERE, "..", "..", "bin", "wind")))
+if os.path.sep in WIND:
+    WIND = os.path.abspath(WIND)
+
+THREADS = """/*
+worker func.hidden() { }
+*/
+struct.Point { int.x }
+interface.Value { func.get() -> int }
+class.Box : Value {
+    constructor() { }
+    func.get() -> int { return 1 }
+}
+global Channel<unique<int.list>>.messages = thread.channel(4)
+global Atomic<bool>.ready = thread.atomic(false)
+global var n = 0
+worker func.double(int.x) -> int { return x + x }
+var job = thread.spawn(double, 21)
+console.print(job.join())
+Mutex<int>.gate = thread.mutex(0)
+Atomic<bool>.flag = thread.atomic(false)
+var changed = thread.condvar()
+with lock gate as value {
+    value += 1
+    flag.store(true)
+    changed.notify_all()
+}
+func.count(borrow<int.list>.data) -> int { return data.len }
+unique<int.list>.numbers = [1, 2]
+console.print(count(numbers))
+frozen<int.list>.snapshot = freeze(move(numbers))
+console.print("func.fake()") // global int.nope
+"""
 
 LIB = """global str.greeting = "hi"
 
@@ -91,7 +126,65 @@ def check(cond, what):
         print("FAIL:", what, file=sys.stderr)
 
 
+def check_grammars():
+    editors = Path(HERE).parent / "editors"
+    kate = ET.parse(editors / "kate/wind.xml")
+    words = {item.text for item in kate.findall(".//list/item")}
+    vscode = json.loads((editors / "vscode/syntaxes/wind.tmLanguage.json").read_text())
+    patterns = [re.compile(p["match"]) for p in vscode["patterns"] if "match" in p]
+    for word in "worker with lock as unique borrow borrow_mut frozen Channel Atomic Mutex Condvar u32 u8".split():
+        check(word in words, f"Kate highlights {word}")
+        check(any(p.fullmatch(word) for p in patterns), f"VS Code highlights {word}")
+
+
+def check_threads(c, tmp):
+    uri = (Path(tmp) / "threads.wnd").as_uri()
+    doc = {"uri": uri}
+    c.notify("textDocument/didOpen", {"textDocument": {
+        **doc, "languageId": "wind", "version": 1, "text": THREADS}})
+    diags = c.wait_diagnostics(uri)
+    check(diags == [], f"Wind 4 Hosted sample: {diags}")
+    result = c.request(70, "textDocument/documentSymbol", {"textDocument": doc})["result"]
+    symbols = {s["name"]: s for s in result}
+    check(not {"hidden", "fake", "nope"}.intersection(symbols), "skip comments and strings")
+    for name, kind in [("Point", 23), ("Box", 5), ("Value", 11), ("messages", 13),
+                       ("ready", 13), ("n", 13), ("double", 12)]:
+        check(symbols.get(name, {}).get("kind") == kind, f"symbol kind for {name}")
+    check(symbols.get("double", {}).get("detail") == "worker func.double(int.x) -> int",
+          "worker signature preserved")
+    check(symbols.get("messages", {}).get("detail") == "global Channel<unique<int.list>>.messages",
+          "nested shared type preserved")
+    for rid, prefix, expected in [(71, "thread.sp", "spawn("), (72, "job.", "join()"),
+                                  (73, "console.", "print("), (74, "flag.", "store(")]:
+        before = THREADS.split(prefix, 1)[0] + prefix
+        pos = {"line": before.count("\n"), "character": len(before.split("\n")[-1])}
+        result = c.request(rid, "textDocument/completion", {"textDocument": doc, "position": pos})
+        labels = {item["label"] for item in result["result"]}
+        check(expected in labels and "thread.spawn(" not in labels, f"completion after {prefix}")
+
+    def change(version, text):
+        c.notify("textDocument/didChange", {"textDocument": {**doc, "version": version},
+                                            "contentChanges": [{"text": text}]})
+        return c.wait_diagnostics(uri)
+
+    for version, (text, code, token) in enumerate([
+            (THREADS + 'console.print("😀" + str(job.join()))', "W2004", "j"),
+            ('console.print("😀Привет") -> bad', "W1002", "->"),
+            ('func.bad() -> int { return "😀" }', "W2001", '"😀"')], 2):
+        diags = change(version, text + "\n")
+        check(len(diags) == 1 and diags[0].get("code") == code, f"{code}: {diags}")
+        if diags:
+            line = text.count("\n")
+            start = u16col(text.split("\n")[-1], token)
+            end = start + len(token.encode("utf-16-le")) // 2
+            check(diags[0]["range"] == {"start": {"line": line, "character": start},
+                                        "end": {"line": line, "character": end}},
+                  f"{code} UTF-16 range: {diags}")
+    check(change(5, THREADS) == [], "fixed buffer clears diagnostics")
+
+
 def main():
+    check_grammars()
     tmp = tempfile.mkdtemp(prefix="windlsp_")
     try:
         libp = os.path.join(tmp, "lib.wnd")
@@ -114,7 +207,7 @@ def main():
         c.notify("textDocument/didOpen", {"textDocument": {
             "uri": main_uri, "languageId": "wind", "version": 1, "text": MAIN}})
         diags = c.wait_diagnostics(main_uri)
-        check(isinstance(diags, list), "diagnostics is a list")
+        check(diags == [], f"valid project has no errors: {diags}")
 
         lines = MAIN.split("\n")
         call_line = 5
@@ -164,6 +257,11 @@ def main():
         check("add" in labels, "completion lists workspace function add")
         check("main" in labels, "completion lists local function main")
         check("greeting" in labels, "completion lists workspace global greeting")
+        for label in ("worker func.", "thread.spawn(", "with lock ", "borrow_mut<", "freeze(",
+                      "Atomic<", "Channel<", "take ", "console.print(", "u8.", "u32."):
+            check(label in labels, f"Wind 4 completion {label}")
+        check(not any(label.startswith(("terminal.", "c.import")) for label in labels),
+              "obsolete syntax not suggested")
 
         r = c.request(5, "textDocument/documentSymbol", {"textDocument": {"uri": main_uri}})
         names = [s["name"] for s in r["result"]]
@@ -240,7 +338,11 @@ def main():
         check(len(diags) >= 1, f"error diagnostics published (got {len(diags)})")
         if diags:
             d = diags[0]
-            check(d["range"]["start"]["line"] == 1, "diagnostic line 1 (0-based)")
+            check(d.get("code") == "W2002" and d["range"] == {
+                "start": {"line": 1, "character": 1}, "end": {"line": 1, "character": 4}},
+                "missing compiler end range falls back to identifier")
+
+        check_threads(c, tmp)
 
         # Unknown request must not hang.
         r = c.request(12, "textDocument/unknownMethod", {})
