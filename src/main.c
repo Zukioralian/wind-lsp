@@ -53,6 +53,8 @@ static int g_nsyms = 0;
 static SrcFile g_files[MAX_FILES];
 static int g_nfiles = 0;
 static char g_root[1024] = {0};
+static char g_id_json[512] = "null";
+static int g_has_id = 0;
 
 /* ---------- growable output buffer ---------- */
 
@@ -807,7 +809,7 @@ static void publish_diagnostics(Doc *d) {
 
 /* ---------- completion ---------- */
 
-static void handle_completion(int id, Doc *d, int line, int ch) {
+static void handle_completion(Doc *d, int line, int ch) {
     static const char *kw[] = {
         "func.", "worker func.", "global ", "var ", "const ", "int.", "str.", "frac.", "bool.",
         "i32.", "u32.", "u8.", "void", "true", "false", "int.list.", "str.list.", "dict[",
@@ -841,7 +843,7 @@ static void handle_completion(int id, Doc *d, int line, int ch) {
         }
     }
     Buf b = {0};
-    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[", g_id_json);
     int first = 1;
     for (size_t i = 0; i < sizeof kw / sizeof kw[0]; i++) {
         if (prefix && (strncmp(kw[i], receiver, prefix) || !kw[i][prefix])) continue;
@@ -888,35 +890,35 @@ static void handle_completion(int id, Doc *d, int line, int ch) {
 
 /* ---------- definition / hover ---------- */
 
-static void handle_definition(int id, Doc *d, int line, int ch) {
+static void handle_definition(Doc *d, int line, int ch) {
     char word[128];
     size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
     Sym *s = wlen > 0 ? find_sym(word, d ? d->uri : NULL, 0) : NULL;
     if (!s) {
         char out[128];
-        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", g_id_json);
         send_msg(out);
         return;
     }
     Buf b = {0};
-    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":", id);
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":", g_id_json);
     buf_location(&b, s->uri, s->line, s->col, s->name_len);
     buf_adds(&b, "}");
     send_buf(&b);
 }
 
-static void handle_hover(int id, Doc *d, int line, int ch) {
+static void handle_hover(Doc *d, int line, int ch) {
     char word[128];
     size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
     Sym *s = wlen > 0 ? find_sym(word, d->uri, 0) : NULL;
     if (!s) {
         char out[128];
-        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", g_id_json);
         send_msg(out);
         return;
     }
     Buf b = {0};
-    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":", id);
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":", g_id_json);
     char md[1024];
     snprintf(md, sizeof md, "```wind\n%s\n```", s->sig);
     buf_json_str(&b, md);
@@ -926,9 +928,9 @@ static void handle_hover(int id, Doc *d, int line, int ch) {
 
 /* ---------- document symbols ---------- */
 
-static void handle_document_symbol(int id, Doc *d) {
+static void handle_document_symbol(Doc *d) {
     Buf b = {0};
-    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[", g_id_json);
     int first = 1;
     char *disk = NULL;
     if (d && !d->text) disk = read_whole_file(d->path);
@@ -1010,12 +1012,12 @@ static int collect_occurrences(const char *text, const char *word, Occ *out, int
     return count;
 }
 
-static void handle_references(int id, Doc *d, int line, int ch, int include_decl) {
+static void handle_references(Doc *d, int line, int ch, int include_decl) {
     char word[128];
     size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
     if (wlen == 0) {
         char out[128];
-        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[]}", id);
+        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[]}", g_id_json);
         send_msg(out);
         return;
     }
@@ -1026,7 +1028,7 @@ static void handle_references(int id, Doc *d, int line, int ch, int include_decl
         if (!strcmp(g_syms[i].name, word)) decls[ndecl++] = &g_syms[i];
 
     Buf b = {0};
-    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[", g_id_json);
     int first = 1;
     Occ occ[4096];
     for (int fi = 0; fi < g_nfiles; fi++) {
@@ -1058,21 +1060,21 @@ static int valid_ident(const char *s) {
     return 1;
 }
 
-static void handle_rename(int id, Doc *d, int line, int ch, const char *new_name) {
+static void handle_rename(Doc *d, int line, int ch, const char *new_name) {
     char word[128];
     size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
     if (wlen == 0 || !valid_ident(new_name) || find_sym(word, NULL, 0) == NULL) {
         char out[256];
         if (wlen > 0 && find_sym(word, NULL, 0) && !valid_ident(new_name))
             snprintf(out, sizeof out,
-                     "{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32602,\"message\":\"invalid identifier\"}}", id);
+                     "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32602,\"message\":\"invalid identifier\"}}", g_id_json);
         else
-            snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+            snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", g_id_json);
         send_msg(out);
         return;
     }
     Buf b = {0};
-    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"changes\":{", id);
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"changes\":{", g_id_json);
     int first_file = 1;
     Occ occ[4096];
     for (int fi = 0; fi < g_nfiles; fi++) {
@@ -1098,7 +1100,7 @@ static void handle_rename(int id, Doc *d, int line, int ch, const char *new_name
 
 /* ---------- signature help ---------- */
 
-static void handle_signature_help(int id, Doc *d, int line, int ch) {
+static void handle_signature_help(Doc *d, int line, int ch) {
     char fn[128] = {0};
     int active = 0;
     const char *open = NULL;
@@ -1155,7 +1157,7 @@ static void handle_signature_help(int id, Doc *d, int line, int ch) {
     Sym *sym = fn[0] ? find_sym(fn, d ? d->uri : NULL, 3) : NULL;
     if (!sym) {
         char out[128];
-        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", g_id_json);
         send_msg(out);
         return;
     }
@@ -1164,7 +1166,7 @@ static void handle_signature_help(int id, Doc *d, int line, int ch) {
     const char *lp = strchr(sym->sig, '(');
     const char *rp = lp ? strrchr(sym->sig, ')') : NULL;
     Buf b = {0};
-    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"signatures\":[{\"label\":", id);
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"signatures\":[{\"label\":", g_id_json);
     buf_json_str(&b, sym->sig);
     buf_adds(&b, ",\"parameters\":[");
     int pcount = 0;
@@ -1199,9 +1201,9 @@ static void handle_signature_help(int id, Doc *d, int line, int ch) {
 
 /* ---------- workspace symbols ---------- */
 
-static void handle_workspace_symbol(int id, const char *query) {
+static void handle_workspace_symbol(const char *query) {
     Buf b = {0};
-    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[", g_id_json);
     int first = 1;
     int emitted = 0;
     for (int i = 0; i < g_nsyms && emitted < 300; i++) {
@@ -1218,6 +1220,34 @@ static void handle_workspace_symbol(int id, const char *query) {
     }
     buf_adds(&b, "]}");
     send_buf(&b);
+}
+
+/* Request id echoed back verbatim: JSON-RPC allows strings, and a
+   numeric-only read would answer string ids with -1 or drop them. */
+static void parse_request_id(const char *msg) {
+    const char *p = json_find_key(msg, "id");
+    g_has_id = 0;
+    snprintf(g_id_json, sizeof g_id_json, "null");
+    if (!p) return;
+    if (*p == '"') {
+        size_t j = 0;
+        g_id_json[j++] = *p++;
+        while (*p && j + 2 < sizeof g_id_json) {
+            char c = *p++;
+            g_id_json[j++] = c;
+            if (c == '\\' && *p) g_id_json[j++] = *p++;
+            else if (c == '"') break;
+        }
+        g_id_json[j] = '\0';
+        g_has_id = j > 1 && g_id_json[j - 1] == '"';
+    } else if (isdigit((unsigned char)*p) || *p == '-') {
+        size_t j = 0;
+        while ((*p && (isdigit((unsigned char)*p) || strchr("-+.eE", *p))) &&
+               j + 1 < sizeof g_id_json)
+            g_id_json[j++] = *p++;
+        g_id_json[j] = '\0';
+        g_has_id = j > 0;
+    }
 }
 
 /* ---------- dispatch ---------- */
@@ -1244,7 +1274,7 @@ int main(int argc, char **argv) {
     while ((msg = read_msg()) != NULL) {
         char method[128] = {0};
         json_get_str(msg, "method", method, sizeof method);
-        int id = json_get_int(msg, "id");
+        parse_request_id(msg);
 
         if (!strcmp(method, "initialize")) {
             char root_uri[1024] = {0}, root_path[1024] = {0};
@@ -1258,7 +1288,7 @@ int main(int argc, char **argv) {
             if (g_root[0]) index_build(g_root);
             char out[1024];
             snprintf(out, sizeof out,
-                     "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"capabilities\":{"
+                     "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"capabilities\":{"
                      "\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":false}},"
                      "\"completionProvider\":{\"triggerCharacters\":[\".\",\"(\"]},"
                      "\"definitionProvider\":true,"
@@ -1267,11 +1297,11 @@ int main(int argc, char **argv) {
                      "\"hoverProvider\":true,"
                      "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},"
                      "\"documentSymbolProvider\":true,"
-                     "\"workspaceSymbolProvider\":true}}}", id);
+                     "\"workspaceSymbolProvider\":true}}}", g_id_json);
             send_msg(out);
         } else if (!strcmp(method, "shutdown")) {
             char out[128];
-            snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+            snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", g_id_json);
             send_msg(out);
         } else if (!strcmp(method, "exit")) {
             free(msg);
@@ -1310,49 +1340,49 @@ int main(int argc, char **argv) {
         } else if (!strcmp(method, "textDocument/completion")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            handle_completion(id, find_or_add_doc(uri),
+            handle_completion(find_or_add_doc(uri),
                               json_get_int(msg, "line"), json_get_int(msg, "character"));
         } else if (!strcmp(method, "textDocument/definition")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            handle_definition(id, find_or_add_doc(uri),
+            handle_definition(find_or_add_doc(uri),
                               json_get_int(msg, "line"), json_get_int(msg, "character"));
         } else if (!strcmp(method, "textDocument/hover")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            handle_hover(id, find_or_add_doc(uri),
+            handle_hover(find_or_add_doc(uri),
                          json_get_int(msg, "line"), json_get_int(msg, "character"));
         } else if (!strcmp(method, "textDocument/signatureHelp")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            handle_signature_help(id, find_or_add_doc(uri),
+            handle_signature_help(find_or_add_doc(uri),
                                   json_get_int(msg, "line"), json_get_int(msg, "character"));
         } else if (!strcmp(method, "textDocument/documentSymbol")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            handle_document_symbol(id, find_or_add_doc(uri));
+            handle_document_symbol(find_or_add_doc(uri));
         } else if (!strcmp(method, "textDocument/references")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
             int inc = json_get_bool(msg, "includeDeclaration");
             if (inc < 0) inc = 1;
-            handle_references(id, find_or_add_doc(uri),
+            handle_references(find_or_add_doc(uri),
                               json_get_int(msg, "line"), json_get_int(msg, "character"), inc);
         } else if (!strcmp(method, "textDocument/rename")) {
             char uri[1024] = {0}, newname[128] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
             json_get_str(msg, "newName", newname, sizeof newname);
-            handle_rename(id, find_or_add_doc(uri),
+            handle_rename(find_or_add_doc(uri),
                           json_get_int(msg, "line"), json_get_int(msg, "character"), newname);
         } else if (!strcmp(method, "workspace/symbol")) {
             char query[256] = {0};
             json_get_str(msg, "query", query, sizeof query);
-            handle_workspace_symbol(id, query);
-        } else if (id >= 0) {
+            handle_workspace_symbol(query);
+        } else if (g_has_id) {
             char out[256];
             snprintf(out, sizeof out,
-                     "{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}",
-                     id);
+                     "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}",
+                     g_id_json);
             send_msg(out);
         }
         free(msg);
