@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -674,23 +676,48 @@ static void publish_diagnostics(Doc *d) {
     close(in_p[0]);
     close(out_p[1]);
 
+    /* Write the document and drain diagnostics at the same time. Writing
+       first deadlocks once both sides fill their pipe buffers. */
     size_t tlen = strlen(d->text);
-    size_t w = 0;
-    while (w < tlen) {
-        ssize_t r = write(in_p[1], d->text + w, tlen - w);
-        if (r <= 0) break;
-        w += (size_t)r;
+    size_t w = 0, n = 0, cap = 262144;
+    char *diag_buf = malloc(cap);
+    if (!diag_buf) {
+        close(in_p[1]);
+        close(out_p[0]);
+        waitpid(pid, NULL, 0);
+        return;
     }
-    close(in_p[1]);
-
-    char *diag_buf = malloc(262144);
-    if (!diag_buf) { close(out_p[0]); waitpid(pid, NULL, 0); return; }
-    size_t n = 0;
-    while (n + 1 < 262144) {
-        ssize_t r = read(out_p[0], diag_buf + n, 262144 - 1 - n);
-        if (r <= 0) break;
-        n += (size_t)r;
+    fcntl(in_p[1], F_SETFL, O_NONBLOCK);
+    fcntl(out_p[0], F_SETFL, O_NONBLOCK);
+    int writing = tlen > 0, reading = 1;
+    if (!writing) close(in_p[1]);
+    while (writing || reading) {
+        struct pollfd pf[2] = {
+            {writing ? in_p[1] : -1, POLLOUT, 0},
+            {reading ? out_p[0] : -1, POLLIN, 0},
+        };
+        if (poll(pf, 2, -1) < 0) break;
+        if (writing && (pf[0].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            ssize_t r = write(in_p[1], d->text + w, tlen - w);
+            if (r > 0) w += (size_t)r;
+            if (r <= 0 || w >= tlen) {
+                close(in_p[1]);
+                writing = 0;
+            }
+        }
+        if (reading && (pf[1].revents & (POLLIN | POLLERR | POLLHUP))) {
+            if (n + 65536 + 1 > cap) {
+                cap *= 2;
+                char *nb = realloc(diag_buf, cap);
+                if (!nb) break;
+                diag_buf = nb;
+            }
+            ssize_t r = read(out_p[0], diag_buf + n, cap - 1 - n);
+            if (r > 0) n += (size_t)r;
+            else if (r == 0 || (pf[1].revents & (POLLERR | POLLHUP))) reading = 0;
+        }
     }
+    if (writing) close(in_p[1]);
     diag_buf[n] = '\0';
     close(out_p[0]);
     waitpid(pid, NULL, 0);
