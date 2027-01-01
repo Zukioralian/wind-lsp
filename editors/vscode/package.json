@@ -2,7 +2,7 @@
   "name": "wind-lang",
   "displayName": "Wind Language",
   "description": "Подсветка и LSP для языка Wind (.wnd)",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "engines": { "vscode": "^1.75.0" },
   "categories": ["Programming Languages"],
   "activationEvents": ["onLanguage:wind"],
