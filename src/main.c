@@ -543,11 +543,42 @@ static char *read_whole_file(const char *path) {
 }
 
 static void path_to_uri(const char *path, char *uri, size_t sz) {
-    size_t n = strlen(path);
-    if (n + 8 > sz) n = sz - 8;
-    memcpy(uri, "file://", 7);
-    memcpy(uri + 7, path, n);
-    uri[7 + n] = '\0';
+    static const char hex[] = "0123456789ABCDEF";
+    size_t j = 0;
+    const char *prefix = "file://";
+    while (*prefix && j + 1 < sz) uri[j++] = *prefix++;
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        unsigned char c = *p;
+        if (isalnum(c) || strchr("/-._~!$&'()*+,;=:@", c)) {
+            if (j + 1 >= sz) break;
+            uri[j++] = (char)c;
+        } else {
+            if (j + 3 >= sz) break;
+            uri[j++] = '%';
+            uri[j++] = hex[c >> 4];
+            uri[j++] = hex[c & 15];
+        }
+    }
+    uri[j] = '\0';
+}
+
+/* file:// URI to a filesystem path, percent-decoding included.
+   Plain paths pass through unchanged. */
+static void uri_to_path(const char *uri, char *path, size_t sz) {
+    const char *p = uri;
+    if (!strncmp(p, "file://localhost/", 17)) p += 16;
+    else if (!strncmp(p, "file://", 7)) p += 7;
+    size_t j = 0;
+    while (*p && j + 1 < sz) {
+        if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+            char tmp[3] = {p[1], p[2], '\0'};
+            path[j++] = (char)strtol(tmp, NULL, 16);
+            p += 3;
+        } else {
+            path[j++] = *p++;
+        }
+    }
+    path[j] = '\0';
 }
 
 static Doc *find_doc(const char *uri) {
@@ -634,10 +665,7 @@ static Doc *find_or_add_doc(const char *uri) {
     if (g_ndocs >= MAX_DOCS) return NULL;
     d = &g_docs[g_ndocs++];
     snprintf(d->uri, sizeof d->uri, "%s", uri);
-    if (!strncmp(uri, "file://", 7))
-        snprintf(d->path, sizeof d->path, "%s", uri + 7);
-    else
-        snprintf(d->path, sizeof d->path, "%s", uri);
+    uri_to_path(uri, d->path, sizeof d->path);
     d->text = NULL;
     return d;
 }
@@ -1223,8 +1251,7 @@ int main(int argc, char **argv) {
             int has_root_uri = json_get_str(msg, "rootUri", root_uri, sizeof root_uri);
             int has_root_path = json_get_str(msg, "rootPath", root_path, sizeof root_path);
             if (has_root_uri && root_uri[0]) {
-                snprintf(g_root, sizeof g_root, "%s",
-                         !strncmp(root_uri, "file://", 7) ? root_uri + 7 : root_uri);
+                uri_to_path(root_uri, g_root, sizeof g_root);
             } else if (has_root_path && root_path[0]) {
                 snprintf(g_root, sizeof g_root, "%s", root_path);
             }
