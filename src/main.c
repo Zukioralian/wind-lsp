@@ -955,16 +955,43 @@ static int collect_occurrences(const char *text, const char *word, Occ *out, int
     int count = 0;
     if (!text || !word || !word[0]) return 0;
     size_t wl = strlen(word);
-    for (const char *p = text; (p = strstr(p, word)) != NULL; p += wl) {
-        if (p > text && is_ident((unsigned char)p[-1])) continue;
-        if (is_ident((unsigned char)p[wl])) continue;
-        if (count >= max) break;
-        int ln, ch;
-        offset_to_pos(text, (size_t)(p - text), &ln, &ch);
-        out[count].line = ln;
-        out[count].col16 = ch;
-        out[count].len16 = (int)wl; /* identifiers are ASCII */
-        count++;
+    const char *p = text;
+    while (*p) {
+        /* Mentions in comments and string literals are not references,
+           and rename must not rewrite them. */
+        if (!strncmp(p, "//", 2)) {
+            p += strcspn(p, "\n");
+            continue;
+        }
+        if (!strncmp(p, "/*", 2)) {
+            const char *e = strstr(p + 2, "*/");
+            if (!e) break;
+            p = e + 2;
+            continue;
+        }
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"' && *p != '\n') {
+                if (*p == '\\' && p[1]) p++;
+                p++;
+            }
+            if (*p == '"') p++;
+            continue;
+        }
+        if (!strncmp(p, word, wl) &&
+            (p == text || !is_ident((unsigned char)p[-1])) &&
+            !is_ident((unsigned char)p[wl])) {
+            if (count >= max) break;
+            int ln, ch;
+            offset_to_pos(text, (size_t)(p - text), &ln, &ch);
+            out[count].line = ln;
+            out[count].col16 = ch;
+            out[count].len16 = (int)wl; /* identifiers are ASCII */
+            count++;
+            p += wl;
+            continue;
+        }
+        p++;
     }
     return count;
 }
