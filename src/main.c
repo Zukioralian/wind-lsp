@@ -1329,50 +1329,67 @@ int main(int argc, char **argv) {
             if (json_get_str(msg, "uri", uri, sizeof uri)) {
                 Doc *d = find_doc(uri);
                 if (d) {
-                    /* Fall back to the on-disk content if it exists. */
+                    /* Fall back to the on-disk content in the index, then
+                       release the slot: closed documents must not pile up
+                       against MAX_DOCS. */
                     char *txt = read_whole_file(d->path);
+                    if (txt) {
+                        index_upsert(uri, d->path, txt);
+                        free(txt);
+                    } else {
+                        index_drop_uri(uri);
+                    }
                     free(d->text);
-                    d->text = txt;
-                    if (txt) index_upsert(uri, d->path, txt);
-                    else index_drop_uri(uri);
+                    int i = (int)(d - g_docs);
+                    memmove(&g_docs[i], &g_docs[i + 1],
+                            (size_t)(g_ndocs - i - 1) * sizeof(Doc));
+                    g_ndocs--;
                 }
             }
         } else if (!strcmp(method, "textDocument/completion")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            handle_completion(find_or_add_doc(uri),
+            handle_completion(find_doc(uri),
                               json_get_int(msg, "line"), json_get_int(msg, "character"));
         } else if (!strcmp(method, "textDocument/definition")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            handle_definition(find_or_add_doc(uri),
+            handle_definition(find_doc(uri),
                               json_get_int(msg, "line"), json_get_int(msg, "character"));
         } else if (!strcmp(method, "textDocument/hover")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            handle_hover(find_or_add_doc(uri),
+            handle_hover(find_doc(uri),
                          json_get_int(msg, "line"), json_get_int(msg, "character"));
         } else if (!strcmp(method, "textDocument/signatureHelp")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            handle_signature_help(find_or_add_doc(uri),
+            handle_signature_help(find_doc(uri),
                                   json_get_int(msg, "line"), json_get_int(msg, "character"));
         } else if (!strcmp(method, "textDocument/documentSymbol")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
-            handle_document_symbol(find_or_add_doc(uri));
+            Doc *d = find_doc(uri);
+            if (d) {
+                handle_document_symbol(d);
+            } else {
+                Doc tmp = {0};
+                snprintf(tmp.uri, sizeof tmp.uri, "%s", uri);
+                uri_to_path(uri, tmp.path, sizeof tmp.path);
+                handle_document_symbol(&tmp);
+            }
         } else if (!strcmp(method, "textDocument/references")) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
             int inc = json_get_bool(msg, "includeDeclaration");
             if (inc < 0) inc = 1;
-            handle_references(find_or_add_doc(uri),
+            handle_references(find_doc(uri),
                               json_get_int(msg, "line"), json_get_int(msg, "character"), inc);
         } else if (!strcmp(method, "textDocument/rename")) {
             char uri[1024] = {0}, newname[128] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
             json_get_str(msg, "newName", newname, sizeof newname);
-            handle_rename(find_or_add_doc(uri),
+            handle_rename(find_doc(uri),
                           json_get_int(msg, "line"), json_get_int(msg, "character"), newname);
         } else if (!strcmp(method, "workspace/symbol")) {
             char query[256] = {0};
