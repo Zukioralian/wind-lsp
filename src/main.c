@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1167,6 +1168,9 @@ static void handle_doc_change(Doc *d, const char *uri, const char *msg, int is_s
 }
 
 int main(int argc, char **argv) {
+    /* A missing wind binary closes the diagnostics pipe early; the write
+       must fail with EPIPE instead of killing the server. */
+    signal(SIGPIPE, SIG_IGN);
     if (argc > 1) snprintf(g_wind_bin, sizeof g_wind_bin, "%s", argv[1]);
     char *msg;
     while ((msg = read_msg()) != NULL) {
