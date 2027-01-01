@@ -394,27 +394,13 @@ static int is_ident(unsigned char c) {
 static size_t word_at_pos(const char *text, int line, int ch, char *word, size_t sz) {
     const char *p = pos_to_ptr(text, line, ch);
     const char *start = p;
-    while (start > text && is_ident((unsigned char)start[-1]) && start[-1] != '\n') start--;
-    size_t n = 0;
-    while (is_ident((unsigned char)*p) && n + 1 < sz) word[n++] = *p++;
-    /* Cursor in the middle of a word: take the whole word, not just the tail. */
-    if (n > 0) {
-        size_t back = 0;
-        while (start < p && back + n + 1 < sz) back++;
-        if (back > 0) {
-            char full[256];
-            size_t fn = 0;
-            for (const char *q = start; is_ident((unsigned char)*q) && fn + 1 < sizeof full; q++)
-                full[fn++] = *q;
-            if (fn > 0) {
-                full[fn] = '\0';
-                size_t cp = fn < sz ? fn : sz - 1;
-                memcpy(word, full, cp);
-                word[cp] = '\0';
-                return cp;
-            }
-        }
-    }
+    while (start > text && is_ident((unsigned char)start[-1])) start--;
+    const char *end = p;
+    while (is_ident((unsigned char)*end)) end++;
+    /* A cursor right after the last letter still belongs to the word. */
+    size_t n = (size_t)(end - start);
+    if (n >= sz) n = sz - 1;
+    memcpy(word, start, n);
     word[n] = '\0';
     return n;
 }
