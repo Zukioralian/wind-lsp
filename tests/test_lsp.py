@@ -183,6 +183,53 @@ def check_threads(c, tmp):
     check(change(5, THREADS) == [], "fixed buffer clears diagnostics")
 
 
+def check_formatting(c, tmp):
+    uri = (Path(tmp) / "fmt.wnd").as_uri()
+    messy = ("func.main() {\n"
+             "int.x = 1   \n"
+             "        if x > 0 {\n"
+             "console.print(\"{ not a brace }\") // }\n"
+             "} else {\n"
+             "console.print(0)\n"
+             "}\n"
+             "}")
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri, "languageId": "wind", "version": 1, "text": messy}})
+    c.wait_diagnostics(uri)
+    r = c.request(80, "textDocument/formatting", {
+        "textDocument": {"uri": uri},
+        "options": {"tabSize": 4, "insertSpaces": True}})
+    edits = r["result"]
+    check(len(edits) == 1, f"formatting returns one edit (got {edits})")
+    if edits:
+        expected = ("func.main() {\n"
+                    "    int.x = 1\n"
+                    "    if x > 0 {\n"
+                    "        console.print(\"{ not a brace }\") // }\n"
+                    "    } else {\n"
+                    "        console.print(0)\n"
+                    "    }\n"
+                    "}")
+        check(edits[0]["newText"] == expected,
+              f"formatted text (got {edits[0]['newText']!r})")
+        check(edits[0]["range"]["start"] == {"line": 0, "character": 0},
+              "formatting edit starts at document start")
+    r = c.request(81, "textDocument/rangeFormatting", {
+        "textDocument": {"uri": uri},
+        "range": {"start": {"line": 1, "character": 0},
+                  "end": {"line": 2, "character": 5}},
+        "options": {"tabSize": 2, "insertSpaces": True}})
+    edits = r["result"]
+    check(len(edits) == 1 and edits[0]["newText"] == "  int.x = 1\n  if x > 0 {",
+          f"range formatting indents only the range (got {edits})")
+    r = c.request(82, "textDocument/formatting", {
+        "textDocument": {"uri": uri},
+        "options": {"tabSize": 4, "insertSpaces": False}})
+    edits = r["result"]
+    check(edits and "\tint.x = 1" in edits[0]["newText"],
+          "tab indentation when insertSpaces is false")
+
+
 def main():
     check_grammars()
     tmp = tempfile.mkdtemp(prefix="windlsp_")
@@ -200,7 +247,8 @@ def main():
                                        "rootUri": "file://" + tmp, "capabilities": {}})
         caps = r["result"]["capabilities"]
         for key in ("definitionProvider", "referencesProvider", "renameProvider",
-                    "hoverProvider", "signatureHelpProvider", "workspaceSymbolProvider"):
+                    "hoverProvider", "signatureHelpProvider", "workspaceSymbolProvider",
+                    "documentFormattingProvider", "documentRangeFormattingProvider"):
             check(bool(caps.get(key)), f"capability {key}")
         c.notify("initialized", {})
 
@@ -359,6 +407,7 @@ def main():
               f"JSON method argument diagnostic published (got {diags})")
 
         check_threads(c, tmp)
+        check_formatting(c, tmp)
 
         # Unknown request must not hang.
         r = c.request(12, "textDocument/unknownMethod", {})
