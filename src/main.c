@@ -895,7 +895,7 @@ static void handle_definition(Doc *d, int line, int ch) {
     size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
     Sym *s = wlen > 0 ? find_sym(word, d ? d->uri : NULL, 0) : NULL;
     if (!s) {
-        char out[128];
+        char out[640];
         snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", g_id_json);
         send_msg(out);
         return;
@@ -912,7 +912,7 @@ static void handle_hover(Doc *d, int line, int ch) {
     size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
     Sym *s = wlen > 0 ? find_sym(word, d->uri, 0) : NULL;
     if (!s) {
-        char out[128];
+        char out[640];
         snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", g_id_json);
         send_msg(out);
         return;
@@ -1016,7 +1016,7 @@ static void handle_references(Doc *d, int line, int ch, int include_decl) {
     char word[128];
     size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
     if (wlen == 0) {
-        char out[128];
+        char out[640];
         snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[]}", g_id_json);
         send_msg(out);
         return;
@@ -1064,7 +1064,7 @@ static void handle_rename(Doc *d, int line, int ch, const char *new_name) {
     char word[128];
     size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
     if (wlen == 0 || !valid_ident(new_name) || find_sym(word, NULL, 0) == NULL) {
-        char out[256];
+        char out[768];
         if (wlen > 0 && find_sym(word, NULL, 0) && !valid_ident(new_name))
             snprintf(out, sizeof out,
                      "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32602,\"message\":\"invalid identifier\"}}", g_id_json);
@@ -1156,7 +1156,7 @@ static void handle_signature_help(Doc *d, int line, int ch) {
     }
     Sym *sym = fn[0] ? find_sym(fn, d ? d->uri : NULL, 3) : NULL;
     if (!sym) {
-        char out[128];
+        char out[640];
         snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", g_id_json);
         send_msg(out);
         return;
@@ -1747,7 +1747,7 @@ int main(int argc, char **argv) {
                      "\"workspaceSymbolProvider\":true}}}", g_id_json);
             send_msg(out);
         } else if (!strcmp(method, "shutdown")) {
-            char out[128];
+            char out[640];
             snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", g_id_json);
             send_msg(out);
         } else if (!strcmp(method, "exit")) {
@@ -1864,7 +1864,7 @@ int main(int argc, char **argv) {
             json_get_str(msg, "query", query, sizeof query);
             handle_workspace_symbol(query);
         } else if (g_has_id) {
-            char out[256];
+            char out[768];
             snprintf(out, sizeof out,
                      "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}",
                      g_id_json);
