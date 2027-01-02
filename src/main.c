@@ -1334,6 +1334,164 @@ static void handle_folding_range(Doc *d) {
     send_buf(&b);
 }
 
+static int json_get_range(const char *msg, int *sl, int *sc, int *el, int *ec);
+
+/* ---------- semantic tokens ---------- */
+
+/* Token type indexes, in legend order. */
+enum {
+    TOK_KEYWORD, TOK_TYPE, TOK_FUNCTION, TOK_VARIABLE,
+    TOK_PROPERTY, TOK_STRING, TOK_NUMBER, TOK_COMMENT
+};
+
+static int word_in(const char *word, const char *const *list, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (!strcmp(word, list[i])) return 1;
+    return 0;
+}
+
+static int classify_ident(Doc *d, const char *word, const char *prev_nonspace,
+                          char next_nonspace, int line, int col) {
+    static const char *keywords[] = {
+        "func", "worker", "global", "var", "const", "use", "take", "from",
+        "if", "else", "while", "for", "in", "repeat", "loop", "break",
+        "continue", "return", "try", "catch", "throw", "defer", "struct",
+        "class", "interface", "constructor", "self", "super", "public",
+        "private", "protected", "static", "abstract", "override", "export",
+        "extern", "with", "lock", "as", "true", "false", "move", "freeze"
+    };
+    static const char *types[] = {
+        "int", "str", "frac", "bool", "void", "i32", "u32", "u8", "i64",
+        "u64", "list", "dict", "Channel", "Atomic", "Mutex", "Condvar",
+        "unique", "borrow", "borrow_mut", "frozen"
+    };
+    if (word_in(word, keywords, sizeof keywords / sizeof keywords[0]))
+        return TOK_KEYWORD;
+    if (word_in(word, types, sizeof types / sizeof types[0]))
+        return TOK_TYPE;
+    Sym *s = find_sym(word, d ? d->uri : NULL, 0);
+    if (s && (s->kind == 7 || s->kind == 8 || s->kind == 22))
+        return TOK_TYPE;
+    if (isupper((unsigned char)word[0]))
+        return TOK_TYPE;
+    (void)line;
+    (void)col;
+    if ((s && s->kind == 3) || next_nonspace == '(')
+        return TOK_FUNCTION;
+    if (prev_nonspace && *prev_nonspace == '.')
+        return TOK_PROPERTY;
+    return TOK_VARIABLE;
+}
+
+static void handle_semantic_tokens(Doc *d, const char *msg, int is_range) {
+    int first_line = 0, last_line = -1;
+    if (is_range) {
+        int sl, sc, el, ec;
+        if (json_get_range(msg, &sl, &sc, &el, &ec)) {
+            first_line = sl;
+            last_line = el;
+        }
+    }
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"data\":[", g_id_json);
+    int prev_line = 0, prev_col = 0, emitted = 0;
+    if (d && d->text) {
+        int block_comment = 0;
+        int ln = 0;
+        for (const char *ls = d->text; *ls; ln++) {
+            const char *le = ls + strcspn(ls, "\n");
+            if (last_line >= 0 && ln > last_line) break;
+            const char *p = ls;
+            while (p < le) {
+                const char *tok_start = NULL, *tok_end = NULL;
+                int type = -1, modifiers = 0;
+                if (block_comment) {
+                    tok_start = p;
+                    const char *e = strstr(p, "*/");
+                    if (e && e + 2 <= le) {
+                        tok_end = e + 2;
+                        block_comment = 0;
+                    } else {
+                        tok_end = le;
+                    }
+                    type = TOK_COMMENT;
+                    p = tok_end;
+                } else if (!strncmp(p, "//", 2)) {
+                    tok_start = p;
+                    tok_end = le;
+                    type = TOK_COMMENT;
+                    p = le;
+                } else if (!strncmp(p, "/*", 2)) {
+                    tok_start = p;
+                    const char *e = strstr(p + 2, "*/");
+                    if (e && e + 2 <= le) {
+                        tok_end = e + 2;
+                    } else {
+                        tok_end = le;
+                        block_comment = 1;
+                    }
+                    type = TOK_COMMENT;
+                    p = tok_end;
+                } else if (*p == '"') {
+                    tok_start = p;
+                    p++;
+                    while (p < le && *p != '"') {
+                        if (*p == '\\' && p + 1 < le) p++;
+                        p++;
+                    }
+                    if (p < le) p++;
+                    tok_end = p;
+                    type = TOK_STRING;
+                } else if (isdigit((unsigned char)*p)) {
+                    tok_start = p;
+                    while (p < le && (isdigit((unsigned char)*p) || *p == '.' || *p == '_')) p++;
+                    tok_end = p;
+                    type = TOK_NUMBER;
+                } else if (isalpha((unsigned char)*p) || *p == '_') {
+                    tok_start = p;
+                    while (p < le && is_ident((unsigned char)*p)) p++;
+                    tok_end = p;
+                    char word[128];
+                    size_t wl = (size_t)(tok_end - tok_start);
+                    if (wl >= sizeof word) wl = sizeof word - 1;
+                    memcpy(word, tok_start, wl);
+                    word[wl] = '\0';
+                    const char *prev = tok_start;
+                    while (prev > ls && isblank((unsigned char)prev[-1])) prev--;
+                    const char *next = tok_end;
+                    while (next < le && isblank((unsigned char)*next)) next++;
+                    int col = col16(ls, tok_start);
+                    type = classify_ident(d, word, prev > ls ? prev - 1 : NULL,
+                                          next < le ? *next : '\0', ln, col);
+                    for (int k = 0; k < g_nsyms; k++)
+                        if (!strcmp(g_syms[k].name, word) &&
+                            !strcmp(g_syms[k].uri, d->uri) &&
+                            g_syms[k].line == ln && g_syms[k].col == col)
+                            modifiers = 1; /* declaration */
+                } else {
+                    p++;
+                    continue;
+                }
+                if (ln < first_line) continue;
+                int col = col16(ls, tok_start);
+                int len = col16(ls, tok_end) - col;
+                if (len <= 0) continue;
+                int dline = ln - prev_line;
+                int dcol = dline == 0 ? col - prev_col : col;
+                buf_addf(&b, "%s%d,%d,%d,%d,%d", emitted ? "," : "",
+                         dline, dcol, len, type, modifiers);
+                prev_line = ln;
+                prev_col = col;
+                emitted++;
+            }
+            if (!*le) break;
+            ls = le + 1;
+        }
+    }
+    buf_adds(&b, "]}}");
+    send_buf(&b);
+}
+
 /* ---------- formatting ---------- */
 
 /* Reads params.range start/end. Returns 1 when a range was present. */
@@ -1583,6 +1741,8 @@ int main(int argc, char **argv) {
                      "\"documentFormattingProvider\":true,"
                      "\"documentHighlightProvider\":true,"
                      "\"foldingRangeProvider\":true,"
+                     "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"property\",\"string\",\"number\",\"comment\"],\"tokenModifiers\":[\"declaration\"]},\"full\":true,\"range\":true},"
+
                      "\"documentRangeFormattingProvider\":true,"
                      "\"workspaceSymbolProvider\":true}}}", g_id_json);
             send_msg(out);
@@ -1693,6 +1853,12 @@ int main(int argc, char **argv) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
             handle_folding_range(find_doc(uri));
+        } else if (!strcmp(method, "textDocument/semanticTokens/full") ||
+                   !strcmp(method, "textDocument/semanticTokens/range")) {
+            char uri[1024] = {0};
+            json_get_str(msg, "uri", uri, sizeof uri);
+            handle_semantic_tokens(find_doc(uri), msg,
+                                   !strcmp(method, "textDocument/semanticTokens/range"));
         } else if (!strcmp(method, "workspace/symbol")) {
             char query[256] = {0};
             json_get_str(msg, "query", query, sizeof query);
