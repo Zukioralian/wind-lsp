@@ -307,6 +307,60 @@ def check_semantic_tokens(c, tmp):
     check(data and data[0] == 3, f"range tokens start at line 3 (got {data})")
 
 
+def check_code_actions(c, tmp):
+    uri = (Path(tmp) / "fix.wnd").as_uri()
+    text = ("global int.count = 0\n"
+            "func.main() {\n"
+            "    console.print(cuont)\n"
+            "}\n")
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri, "languageId": "wind", "version": 1, "text": text}})
+    diags = c.wait_diagnostics(uri)
+    check(len(diags) >= 1, f"fix sample diagnostics (got {diags})")
+    r = c.request(87, "textDocument/codeAction", {
+        "textDocument": {"uri": uri},
+        "range": {"start": {"line": 2, "character": 18},
+                  "end": {"line": 2, "character": 23}},
+        "context": {"diagnostics": diags}})
+    actions = {a["title"]: a for a in r["result"]}
+    check("Declare variable 'cuont'" in actions,
+          f"declare quick fix (got {list(actions)})")
+    check("Change to 'count'" in actions, "near miss quick fix")
+    # The compiler stops at the first error, so the JSON sample is separate.
+    uri2 = (Path(tmp) / "fix2.wnd").as_uri()
+    text2 = ("func.main() {\n"
+             "    var root = json.decode(\"{}\")\n"
+             "    str.s = root.get(\"a\").str(1)\n"
+             "    console.print(s)\n"
+             "}\n")
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri2, "languageId": "wind", "version": 1, "text": text2}})
+    diags2 = c.wait_diagnostics(uri2)
+    r = c.request(89, "textDocument/codeAction", {
+        "textDocument": {"uri": uri2},
+        "range": {"start": {"line": 2, "character": 25},
+                  "end": {"line": 2, "character": 28}},
+        "context": {"diagnostics": diags2}})
+    actions2 = {a["title"]: a for a in r["result"]}
+    check("Remove arguments" in actions2,
+          f"remove arguments quick fix (got {list(actions2)}, diags {diags2})")
+    if "Declare variable 'cuont'" in actions:
+        edit = actions["Declare variable 'cuont'"]["edit"]["changes"][uri][0]
+        check(edit["newText"] == "    var cuont = 0\n",
+              f"declare edit text (got {edit})")
+    if "Remove arguments" in actions2:
+        edit = actions2["Remove arguments"]["edit"]["changes"][uri2][0]
+        check(edit["newText"] == "" and edit["range"]["start"]["line"] == 2,
+              f"remove arguments edit (got {edit})")
+    r = c.request(88, "textDocument/codeAction", {
+        "textDocument": {"uri": uri},
+        "range": {"start": {"line": 0, "character": 0},
+                  "end": {"line": 0, "character": 0}},
+        "context": {"diagnostics": [], "only": ["source"]}})
+    check(all(a["kind"] == "source" for a in r["result"]),
+          "only source actions when requested")
+
+
 def main():
     check_grammars()
     tmp = tempfile.mkdtemp(prefix="windlsp_")
@@ -327,7 +381,7 @@ def main():
                     "hoverProvider", "signatureHelpProvider", "workspaceSymbolProvider",
                     "documentFormattingProvider", "documentRangeFormattingProvider",
                     "documentHighlightProvider", "foldingRangeProvider",
-                    "semanticTokensProvider"):
+                    "semanticTokensProvider", "codeActionProvider"):
             check(bool(caps.get(key)), f"capability {key}")
         c.notify("initialized", {})
 
@@ -489,6 +543,7 @@ def main():
         check_formatting(c, tmp)
         check_highlight_folding(c, tmp)
         check_semantic_tokens(c, tmp)
+        check_code_actions(c, tmp)
 
         # Unknown request must not hang.
         r = c.request(12, "textDocument/unknownMethod", {})
