@@ -264,6 +264,49 @@ def check_highlight_folding(c, tmp):
     check((2, 3, "comment") in folds, "block comment fold")
 
 
+def check_semantic_tokens(c, tmp):
+    uri = (Path(tmp) / "sem.wnd").as_uri()
+    text = ("global int.total = 0 // sum\n"
+            "func.main() {\n"
+            "    str.label = \"x\"\n"
+            "    total = total + 42\n"
+            "    console.print(label)\n"
+            "}\n")
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri, "languageId": "wind", "version": 1, "text": text}})
+    c.wait_diagnostics(uri)
+    r = c.request(85, "textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})
+    data = r["result"]["data"]
+    check(len(data) % 5 == 0 and data, "semantic token data is quintuples")
+    legend = ["keyword", "type", "function", "variable", "property",
+              "string", "number", "comment"]
+    tokens = []
+    line = col = 0
+    lines = text.split("\n")
+    for i in range(0, len(data), 5):
+        dline, dcol, length, ttype, mods = data[i:i + 5]
+        line += dline
+        col = col + dcol if dline == 0 else dcol
+        tokens.append((lines[line][col:col + length], legend[ttype], mods, line, col))
+    by_word = {}
+    for word, ttype, mods, ln, cl in tokens:
+        by_word.setdefault(word, []).append((ttype, mods))
+    check(by_word.get("global", [()])[0][0] == "keyword", f"keyword token (got {tokens})")
+    check(by_word.get("int", [()])[0][0] == "type", "type token")
+    check(("variable", 1) in by_word.get("total", []), "declaration modifier on total")
+    check(by_word.get('"x"', [()])[0][0] == "string", "string token")
+    check(by_word.get("42", [()])[0][0] == "number", "number token")
+    check(by_word.get("// sum", [()])[0][0] == "comment", "comment token")
+    check(by_word.get("print", [()])[0][0] == "function", "method call token")
+    check(by_word.get("main", [()])[0][0] == "function", "function declaration token")
+    r = c.request(86, "textDocument/semanticTokens/range", {
+        "textDocument": {"uri": uri},
+        "range": {"start": {"line": 3, "character": 0},
+                  "end": {"line": 3, "character": 20}}})
+    data = r["result"]["data"]
+    check(data and data[0] == 3, f"range tokens start at line 3 (got {data})")
+
+
 def main():
     check_grammars()
     tmp = tempfile.mkdtemp(prefix="windlsp_")
@@ -283,7 +326,8 @@ def main():
         for key in ("definitionProvider", "referencesProvider", "renameProvider",
                     "hoverProvider", "signatureHelpProvider", "workspaceSymbolProvider",
                     "documentFormattingProvider", "documentRangeFormattingProvider",
-                    "documentHighlightProvider", "foldingRangeProvider"):
+                    "documentHighlightProvider", "foldingRangeProvider",
+                    "semanticTokensProvider"):
             check(bool(caps.get(key)), f"capability {key}")
         c.notify("initialized", {})
 
@@ -444,6 +488,7 @@ def main():
         check_threads(c, tmp)
         check_formatting(c, tmp)
         check_highlight_folding(c, tmp)
+        check_semantic_tokens(c, tmp)
 
         # Unknown request must not hang.
         r = c.request(12, "textDocument/unknownMethod", {})
