@@ -1178,6 +1178,7 @@ static void handle_document_symbol(Doc *d) {
 
 typedef struct {
     int line, col16, len16;
+    size_t off;
 } Occ;
 
 static int collect_occurrences(const char *text, const char *word, Occ *out, int max) {
@@ -1213,6 +1214,7 @@ static int collect_occurrences(const char *text, const char *word, Occ *out, int
             if (count >= max) break;
             int ln, ch;
             offset_to_pos(text, (size_t)(p - text), &ln, &ch);
+            out[count].off = (size_t)(p - text);
             out[count].line = ln;
             out[count].col16 = ch;
             out[count].len16 = (int)wl; /* identifiers are ASCII */
@@ -1225,41 +1227,290 @@ static int collect_occurrences(const char *text, const char *word, Occ *out, int
     return count;
 }
 
+static int word_in(const char *word, const char *const *list, size_t n);
+
+/* ---------- scope resolution for references and rename ---------- */
+
+typedef struct {
+    size_t start, end; /* byte offsets, end past the closing brace */
+} Span;
+
+static int collect_blocks(const char *text, Span *out, int max) {
+    int count = 0;
+    size_t stack[256];
+    int nstack = 0;
+    const char *p = text;
+    while (*p) {
+        if (!strncmp(p, "//", 2)) { p += strcspn(p, "\n"); continue; }
+        if (!strncmp(p, "/*", 2)) {
+            const char *e = strstr(p + 2, "*/");
+            if (!e) break;
+            p = e + 2;
+            continue;
+        }
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"' && *p != '\n') {
+                if (*p == '\\' && p[1]) p++;
+                p++;
+            }
+            if (*p == '"') p++;
+            continue;
+        }
+        if (*p == '{') {
+            if (nstack < 256) stack[nstack++] = (size_t)(p - text);
+        } else if (*p == '}' && nstack > 0) {
+            if (count < max) {
+                out[count].start = stack[--nstack];
+                out[count].end = (size_t)(p - text) + 1;
+                count++;
+            } else {
+                nstack--;
+            }
+        }
+        p++;
+    }
+    return count;
+}
+
+typedef struct {
+    size_t name_off;
+    Span scope;
+} LocalDecl;
+
+static int is_type_word(const char *w) {
+    static const char *types[] = {
+        "int", "str", "frac", "bool", "void", "i32", "u32", "u8", "i64",
+        "u64", "list", "dict", "Channel", "Atomic", "Mutex", "Condvar",
+        "unique", "borrow", "borrow_mut", "frozen", "var", "const"
+    };
+    return word_in(w, types, sizeof types / sizeof types[0]) ||
+           isupper((unsigned char)w[0]);
+}
+
+/* Finds local declarations of word: type.name, var name, parameters and
+   loop variables. Top-level func/class/struct/interface names and global
+   variables are not local; the symbol index covers those. */
+static int find_local_decls(const char *text, const char *word, LocalDecl *out, int max) {
+    Span blocks[512];
+    int nblocks = collect_blocks(text, blocks, 512);
+    int count = 0;
+    size_t wl = strlen(word);
+    const char *p = text;
+    while (*p && count < max) {
+        if (!strncmp(p, "//", 2)) { p += strcspn(p, "\n"); continue; }
+        if (!strncmp(p, "/*", 2)) {
+            const char *e = strstr(p + 2, "*/");
+            if (!e) break;
+            p = e + 2;
+            continue;
+        }
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"' && *p != '\n') {
+                if (*p == '\\' && p[1]) p++;
+                p++;
+            }
+            if (*p == '"') p++;
+            continue;
+        }
+        if (strncmp(p, word, wl) != 0 ||
+            (p > text && is_ident((unsigned char)p[-1])) ||
+            is_ident((unsigned char)p[wl])) {
+            p++;
+            continue;
+        }
+        size_t off = (size_t)(p - text);
+        /* Previous non-space character and the word before it. */
+        const char *prev = p;
+        while (prev > text && isblank((unsigned char)prev[-1])) prev--;
+        char prev_word[64] = {0};
+        int prev_is_dot = prev > text && prev[-1] == '.';
+        if (prev > text) {
+            const char *we = prev_is_dot ? prev - 1 : prev;
+            const char *ws = we;
+            while (ws > text && is_ident((unsigned char)ws[-1])) ws--;
+            size_t n = (size_t)(we - ws);
+            if (n >= sizeof prev_word) n = sizeof prev_word - 1;
+            memcpy(prev_word, ws, n);
+            prev_word[n] = '\0';
+            if (prev_is_dot && we > text && we[-1] == '>')
+                snprintf(prev_word, sizeof prev_word, "unique");
+        }
+        /* A global declaration on this line is not a local one. */
+        const char *ls = p;
+        while (ls > text && ls[-1] != '\n') ls--;
+        int line_global = 0;
+        {
+            const char *t = ls;
+            while (isblank((unsigned char)*t)) t++;
+            line_global = !strncmp(t, "global", 6) && isblank((unsigned char)t[6]);
+        }
+        int is_decl = 0, is_param = 0;
+        if (!line_global) {
+            if (prev_is_dot && is_type_word(prev_word) &&
+                strcmp(prev_word, "func") && strcmp(prev_word, "class") &&
+                strcmp(prev_word, "struct") && strcmp(prev_word, "interface"))
+                is_decl = 1;
+            else if (!prev_is_dot && (!strcmp(prev_word, "var") ||
+                                      !strcmp(prev_word, "const") ||
+                                      !strcmp(prev_word, "for") ||
+                                      !strcmp(prev_word, "catch")))
+                is_decl = 1;
+        }
+        if (is_decl) {
+            /* Parameter: inside the parentheses of a func declaration on
+               this line, before its body opens. */
+            const char *open_paren = NULL;
+            for (const char *q = ls; q < p; q++)
+                if (*q == '(') open_paren = q;
+            if (open_paren && strstr(ls, "func.") && strstr(ls, "func.") < p) {
+                const char *brace = strchr(p, '{');
+                const char *close_paren = strchr(p, ')');
+                if (brace && close_paren && close_paren < brace) is_param = 1;
+            }
+            Span scope = {0, strlen(text)};
+            if (is_param) {
+                const char *brace = strchr(p, '{');
+                size_t boff = (size_t)(brace - text);
+                for (int i = 0; i < nblocks; i++)
+                    if (blocks[i].start == boff) scope = blocks[i];
+            } else {
+                size_t best = (size_t)-1;
+                for (int i = 0; i < nblocks; i++)
+                    if (blocks[i].start < off && off < blocks[i].end &&
+                        blocks[i].end - blocks[i].start < best) {
+                        best = blocks[i].end - blocks[i].start;
+                        scope = blocks[i];
+                    }
+            }
+            out[count].name_off = off;
+            out[count].scope = scope;
+            count++;
+        }
+        p += wl;
+    }
+    return count;
+}
+
+typedef struct {
+    int is_local;
+    int found;
+    LocalDecl local;      /* when is_local */
+    Sym *global;          /* when not local */
+    int multi_global;     /* several top-level declarations share the name */
+} Target;
+
+static Target resolve_target(Doc *d, const char *word, size_t cursor_off) {
+    Target t = {0};
+    if (!d || !d->text) return t;
+    LocalDecl decls[64];
+    int n = find_local_decls(d->text, word, decls, 64);
+    LocalDecl *best = NULL;
+    for (int i = 0; i < n; i++) {
+        if (cursor_off >= decls[i].name_off &&
+            cursor_off >= decls[i].scope.start &&
+            cursor_off < decls[i].scope.end) {
+            if (!best || decls[i].scope.end - decls[i].scope.start <
+                             best->scope.end - best->scope.start)
+                best = &decls[i];
+        }
+    }
+    if (best) {
+        t.is_local = 1;
+        t.found = 1;
+        t.local = *best;
+        return t;
+    }
+    Sym *s = find_sym(word, d->uri, 0);
+    if (s) {
+        t.found = 1;
+        t.global = s;
+        int count = 0;
+        for (int i = 0; i < g_nsyms; i++)
+            if (!strcmp(g_syms[i].name, word)) count++;
+        t.multi_global = count > 1;
+    }
+    return t;
+}
+
+/* Whether an occurrence at off in text refers to the target, given the
+   local declarations of the same name in that file. */
+static int occurrence_matches(const char *text, const char *word, size_t off,
+                              const Target *t, int same_file) {
+    LocalDecl decls[64];
+    int n = find_local_decls(text, word, decls, 64);
+    if (t->is_local) {
+        if (!same_file) return 0;
+        if (off < t->local.name_off || off >= t->local.scope.end) return 0;
+        for (int i = 0; i < n; i++) {
+            if (decls[i].name_off == t->local.name_off) continue;
+            /* A nested redeclaration shadows the target in its scope. */
+            if (decls[i].scope.start >= t->local.scope.start &&
+                decls[i].scope.end <= t->local.scope.end &&
+                off >= decls[i].name_off && off < decls[i].scope.end)
+                return 0;
+        }
+        return 1;
+    }
+    for (int i = 0; i < n; i++)
+        if (off >= decls[i].name_off && off < decls[i].scope.end)
+            return 0; /* shadowed by a local declaration */
+    return 1;
+}
+
+/* With several top-level declarations of one name, only the declaring
+   file and files that use its module can refer to the target. */
+static int file_can_refer(SrcFile *f, const Target *t) {
+    if (!t->multi_global || !t->global) return 1;
+    if (!strcmp(f->uri, t->global->uri)) return 1;
+    const char *base = strrchr(t->global->uri, '/');
+    base = base ? base + 1 : t->global->uri;
+    char module[128];
+    snprintf(module, sizeof module, "%.127s", base);
+    char *dot = strrchr(module, '.');
+    if (dot) *dot = '\0';
+    char needle[160];
+    snprintf(needle, sizeof needle, "use %s", module);
+    return strstr(f->text, needle) != NULL;
+}
+
 static void handle_references(Doc *d, int line, int ch, int include_decl) {
     char word[128];
     size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
-    if (wlen == 0) {
-        char out[640];
-        snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[]}", g_id_json);
-        send_msg(out);
-        return;
-    }
-    /* Find declaration positions for the exclude-declaration case. */
-    Sym *decls[64];
-    int ndecl = 0;
-    for (int i = 0; i < g_nsyms && ndecl < 64; i++)
-        if (!strcmp(g_syms[i].name, word)) decls[ndecl++] = &g_syms[i];
-
     Buf b = {0};
     buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[", g_id_json);
-    int first = 1;
-    Occ occ[4096];
-    for (int fi = 0; fi < g_nfiles; fi++) {
-        int n = collect_occurrences(g_files[fi].text, word, occ, 4096);
-        for (int i = 0; i < n; i++) {
-            if (!include_decl) {
-                int is_decl = 0;
-                for (int k = 0; k < ndecl; k++)
-                    if (!strcmp(decls[k]->uri, g_files[fi].uri) &&
-                        decls[k]->line == occ[i].line && decls[k]->col == occ[i].col16) {
+    if (wlen > 0) {
+        size_t cursor_off = (size_t)(pos_to_ptr(d->text, line, ch) - d->text);
+        Target t = resolve_target(d, word, cursor_off);
+        int first = 1;
+        Occ occ[4096];
+        for (int fi = 0; fi < g_nfiles; fi++) {
+            int same_file = !strcmp(g_files[fi].uri, d->uri);
+            if (t.found && !t.is_local && !file_can_refer(&g_files[fi], &t))
+                continue;
+            if (!t.found && !same_file) continue;
+            int n = collect_occurrences(g_files[fi].text, word, occ, 4096);
+            for (int i = 0; i < n; i++) {
+                if (t.found &&
+                    !occurrence_matches(g_files[fi].text, word, occ[i].off, &t, same_file))
+                    continue;
+                if (!include_decl) {
+                    int is_decl = 0;
+                    if (t.is_local && same_file && occ[i].off == t.local.name_off)
                         is_decl = 1;
-                        break;
-                    }
-                if (is_decl) continue;
+                    for (int k = 0; k < g_nsyms; k++)
+                        if (!strcmp(g_syms[k].name, word) &&
+                            !strcmp(g_syms[k].uri, g_files[fi].uri) &&
+                            g_syms[k].line == occ[i].line &&
+                            g_syms[k].col == occ[i].col16)
+                            is_decl = 1;
+                    if (is_decl) continue;
+                }
+                buf_adds(&b, first ? "" : ",");
+                buf_location(&b, g_files[fi].uri, occ[i].line, occ[i].col16, occ[i].len16);
+                first = 0;
             }
-            buf_adds(&b, first ? "" : ",");
-            buf_location(&b, g_files[fi].uri, occ[i].line, occ[i].col16, occ[i].len16);
-            first = 0;
         }
     }
     buf_adds(&b, "]}");
@@ -1273,12 +1524,49 @@ static int valid_ident(const char *s) {
     return 1;
 }
 
+static void handle_prepare_rename(Doc *d, int line, int ch) {
+    char word[128];
+    size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
+    int ok = 0;
+    int start_col = 0;
+    if (wlen > 0) {
+        const char *cur = pos_to_ptr(d->text, line, ch);
+        size_t cursor_off = (size_t)(cur - d->text);
+        Target t = resolve_target(d, word, cursor_off);
+        ok = t.found;
+        const char *start = cur;
+        while (start > d->text && is_ident((unsigned char)start[-1])) start--;
+        start_col = col16(line_start_at(d->text, line), start);
+    }
+    if (!ok) {
+        char out[640];
+        snprintf(out, sizeof out,
+                 "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32602,"
+                 "\"message\":\"cannot rename this symbol\"}}", g_id_json);
+        send_msg(out);
+        return;
+    }
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"range\":"
+                 "{\"start\":{\"line\":%d,\"character\":%d},"
+                 "\"end\":{\"line\":%d,\"character\":%d}},\"placeholder\":",
+             g_id_json, line, start_col, line, start_col + (int)wlen);
+    buf_json_str(&b, word);
+    buf_adds(&b, "}}");
+    send_buf(&b);
+}
+
 static void handle_rename(Doc *d, int line, int ch, const char *new_name) {
     char word[128];
     size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
-    if (wlen == 0 || !valid_ident(new_name) || find_sym(word, NULL, 0) == NULL) {
+    Target t = {0};
+    if (wlen > 0) {
+        size_t cursor_off = (size_t)(pos_to_ptr(d->text, line, ch) - d->text);
+        t = resolve_target(d, word, cursor_off);
+    }
+    if (!t.found || !valid_ident(new_name)) {
         char out[768];
-        if (wlen > 0 && find_sym(word, NULL, 0) && !valid_ident(new_name))
+        if (t.found && !valid_ident(new_name))
             snprintf(out, sizeof out,
                      "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32602,\"message\":\"invalid identifier\"}}", g_id_json);
         else
@@ -1292,21 +1580,28 @@ static void handle_rename(Doc *d, int line, int ch, const char *new_name) {
     Occ occ[4096];
     for (int fi = 0; fi < g_nfiles; fi++) {
         if (g_files[fi].from_package) continue;
+        int same_file = !strcmp(g_files[fi].uri, d->uri);
+        if (!t.is_local && !file_can_refer(&g_files[fi], &t)) continue;
         int n = collect_occurrences(g_files[fi].text, word, occ, 4096);
-        if (n == 0) continue;
-        buf_adds(&b, first_file ? "" : ",");
-        buf_json_str(&b, g_files[fi].uri);
-        buf_adds(&b, ":[");
+        int emitted = 0;
         for (int i = 0; i < n; i++) {
+            if (!occurrence_matches(g_files[fi].text, word, occ[i].off, &t, same_file))
+                continue;
+            if (!emitted) {
+                buf_adds(&b, first_file ? "" : ",");
+                buf_json_str(&b, g_files[fi].uri);
+                buf_adds(&b, ":[");
+                first_file = 0;
+            }
             buf_addf(&b, "%s{\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
                          "\"end\":{\"line\":%d,\"character\":%d}},\"newText\":",
-                     i ? "," : "", occ[i].line, occ[i].col16,
+                     emitted ? "," : "", occ[i].line, occ[i].col16,
                      occ[i].line, occ[i].col16 + occ[i].len16);
             buf_json_str(&b, new_name);
             buf_adds(&b, "}");
+            emitted++;
         }
-        buf_adds(&b, "]");
-        first_file = 0;
+        if (emitted) buf_adds(&b, "]");
     }
     buf_adds(&b, "}}}");
     send_buf(&b);
@@ -1444,18 +1739,25 @@ static void handle_document_highlight(Doc *d, int line, int ch) {
     char word[128];
     size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
     if (wlen > 0) {
+        size_t cursor_off = (size_t)(pos_to_ptr(d->text, line, ch) - d->text);
+        Target t = resolve_target(d, word, cursor_off);
         Occ occ[4096];
         int n = collect_occurrences(d->text, word, occ, 4096);
+        int emitted = 0;
         for (int i = 0; i < n; i++) {
+            if (t.found && !occurrence_matches(d->text, word, occ[i].off, &t, 1))
+                continue;
             int kind = 2; /* Read */
+            if (t.is_local && occ[i].off == t.local.name_off) kind = 3;
             for (int k = 0; k < g_nsyms; k++)
                 if (!strcmp(g_syms[k].name, word) && !strcmp(g_syms[k].uri, d->uri) &&
                     g_syms[k].line == occ[i].line && g_syms[k].col == occ[i].col16)
                     kind = 3; /* Write: the declaration itself */
             buf_addf(&b, "%s{\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
                          "\"end\":{\"line\":%d,\"character\":%d}},\"kind\":%d}",
-                     i ? "," : "", occ[i].line, occ[i].col16,
+                     emitted ? "," : "", occ[i].line, occ[i].col16,
                      occ[i].line, occ[i].col16 + occ[i].len16, kind);
+            emitted++;
         }
     }
     buf_adds(&b, "]}");
@@ -2163,7 +2465,8 @@ int main(int argc, char **argv) {
                      "\"completionProvider\":{\"triggerCharacters\":[\".\",\"(\"]},"
                      "\"definitionProvider\":true,"
                      "\"referencesProvider\":true,"
-                     "\"renameProvider\":true,"
+                     "\"renameProvider\":{\"prepareProvider\":true},"
+
                      "\"hoverProvider\":true,"
                      "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},"
                      "\"documentSymbolProvider\":true,"
@@ -2296,6 +2599,11 @@ int main(int argc, char **argv) {
             handle_code_action(find_doc(uri), msg);
         } else if (!strcmp(method, "workspace/didChangeWatchedFiles")) {
             if (g_root[0]) index_build(g_root);
+        } else if (!strcmp(method, "textDocument/prepareRename")) {
+            char uri[1024] = {0};
+            json_get_str(msg, "uri", uri, sizeof uri);
+            handle_prepare_rename(find_doc(uri),
+                                  json_get_int(msg, "line"), json_get_int(msg, "character"));
         } else if (!strcmp(method, "workspace/symbol")) {
             char query[256] = {0};
             json_get_str(msg, "query", query, sizeof query);
