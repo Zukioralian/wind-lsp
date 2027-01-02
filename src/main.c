@@ -700,7 +700,9 @@ static void index_native_manifest(const char *dir) {
     if (!toml) return;
     char uri[1024];
     path_to_uri(path, uri, sizeof uri);
-    const char *p = toml;
+    const char *funcs = strstr(toml, "functions");
+    if (!funcs) { free(toml); return; }
+    const char *p = funcs;
     while ((p = strstr(p, "name")) != NULL) {
         const char *q = p + 4;
         while (*q == ' ' || *q == '\t') q++;
