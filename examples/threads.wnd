@@ -1,0 +1,16 @@
+// Threads in Hosted mode. Hover shows the worker signature,
+// completion after thread. and after job. offers the calls.
+
+worker func.double(int.x) -> int {
+    return x + x
+}
+
+func.main() {
+    Atomic<bool>.ready = thread.atomic(false)
+    var job = thread.spawn(double, 21)
+    console.print(job.join())
+    ready.store(true)
+    console.print(ready.load())
+}
+
+main()
