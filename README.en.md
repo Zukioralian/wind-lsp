@@ -2,12 +2,12 @@
 
 # wind-lsp
 
-A language server for Wind 4.0.0. Written in C, talks to the editor over LSP.
+A language server for Wind 4.1.0. Written in C, talks to the editor over LSP.
 
 ## Dependencies
 
 - `gcc` or `clang`, `make`
-- `wind` 4.0.0 in `PATH`, or at the path given as the server's first argument
+- `wind` 4.1.0 in `PATH`, or at the path given as the server's first argument
 - Python 3 for the tests
 
 ## Build and run
@@ -46,7 +46,7 @@ For open files the server reads the text from the editor. References and rename 
 
 ## Tests
 
-`make test` builds the server and runs `tests/test_lsp.py`. The tests create a temporary project, send JSON-RPC requests and check the answers, including Wind 4.0.0 error ranges and thread hints. By default the tests call `../bin/wind`. To test the compiler from `PATH`, run `make test WIND=wind`.
+`make test` builds the server and runs `tests/test_lsp.py`. The tests create a temporary project, send JSON-RPC requests and check the answers, including Wind 4.1.0 error ranges and thread hints. By default the tests call `../bin/wind`. To test the compiler from `PATH`, run `make test WIND=wind`.
 
 ## Editor setup
 
