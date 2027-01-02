@@ -1,0 +1,25 @@
+// Types and scopes. Rename on the local total stays inside main,
+// rename on the global counter covers the declaration and its uses.
+
+struct.Point {
+    int.x
+    int.y
+}
+
+global int.counter = 0
+
+func.sum(int.list.values) -> int {
+    int.total = 0
+    loop value in values {
+        total = total + value
+    }
+    return total
+}
+
+func.main() {
+    int.total = sum([1, 2, 3])
+    counter = counter + total
+    console.print(counter)
+}
+
+main()
