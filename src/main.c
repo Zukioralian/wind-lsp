@@ -1222,6 +1222,177 @@ static void handle_workspace_symbol(const char *query) {
     send_buf(&b);
 }
 
+/* ---------- formatting ---------- */
+
+/* Reads params.range start/end. Returns 1 when a range was present. */
+static int json_get_range(const char *msg, int *sl, int *sc, int *el, int *ec) {
+    const char *range = json_find_key(msg, "range");
+    if (!range) return 0;
+    const char *start = json_find_key(range, "start");
+    const char *end = start ? json_find_key(start, "end") : NULL;
+    if (!start || !end) return 0;
+    *sl = json_get_int(start, "line");
+    *sc = json_get_int(start, "character");
+    *el = json_get_int(end, "line");
+    *ec = json_get_int(end, "character");
+    return *sl >= 0 && *el >= *sl;
+}
+
+static void buf_text_edit(Buf *b, int sl, int sc, int el, int ec, const char *new_text) {
+    buf_addf(b, "{\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
+                "\"end\":{\"line\":%d,\"character\":%d}},\"newText\":",
+             sl, sc, el, ec);
+    buf_json_str(b, new_text);
+    buf_adds(b, "}");
+}
+
+/* Brace delta of one line, ignoring strings and comments. block_comment
+   carries the state across lines. leading_closes counts the run of closing
+   braces at the start of the trimmed line, for dedenting "} else {". */
+static int line_brace_delta(const char *ls, const char *le, int *block_comment,
+                            int *leading_closes) {
+    int delta = 0;
+    *leading_closes = 0;
+    const char *p = ls;
+    while (p < le && isblank((unsigned char)*p)) p++;
+    while (p < le && *p == '}') {
+        (*leading_closes)++;
+        p++;
+        while (p < le && isblank((unsigned char)*p)) p++;
+    }
+    for (p = ls; p < le; p++) {
+        if (*block_comment) {
+            if (!strncmp(p, "*/", 2)) { *block_comment = 0; p++; }
+            continue;
+        }
+        if (!strncmp(p, "//", 2)) break;
+        if (!strncmp(p, "/*", 2)) { *block_comment = 1; p++; continue; }
+        if (*p == '"') {
+            while (++p < le && *p != '"')
+                if (*p == '\\' && p + 1 < le) p++;
+            if (p >= le) break;
+            continue;
+        }
+        if (*p == '{') delta++;
+        else if (*p == '}') delta--;
+    }
+    return delta;
+}
+
+/* Reindents by brace depth and trims trailing whitespace. Line contents
+   are otherwise kept as written: no rewrapping, no spacing changes inside
+   a line, lines inside a block comment keep their leading whitespace.
+   Returns a malloc'd copy with the same number of lines, plus a final
+   newline when the input was not empty. */
+static char *format_text(const char *text, int tab_size, int insert_spaces) {
+    if (!text || !text[0]) return NULL;
+    if (tab_size < 1 || tab_size > 8) tab_size = 4;
+    Buf out = {0};
+    int depth = 0, block_comment = 0;
+    for (const char *ls = text; *ls; ) {
+        const char *le = ls + strcspn(ls, "\n");
+        const char *trim_end = le;
+        while (trim_end > ls && isblank((unsigned char)trim_end[-1])) trim_end--;
+        const char *trim_start = ls;
+        while (trim_start < trim_end && isblank((unsigned char)*trim_start)) trim_start++;
+        int was_block = block_comment;
+        int leading = 0;
+        int delta = line_brace_delta(ls, le, &block_comment, &leading);
+        if (trim_start < trim_end) {
+            if (was_block) {
+                buf_addn(&out, ls, (size_t)(trim_end - ls));
+            } else {
+                int indent = depth - leading;
+                if (indent < 0) indent = 0;
+                for (int i = 0; i < indent; i++) {
+                    if (insert_spaces)
+                        for (int k = 0; k < tab_size; k++) buf_addn(&out, " ", 1);
+                    else
+                        buf_addn(&out, "\t", 1);
+                }
+                buf_addn(&out, trim_start, (size_t)(trim_end - trim_start));
+            }
+        }
+        buf_addn(&out, "\n", 1);
+        depth += delta;
+        if (depth < 0) depth = 0;
+        if (!*le) break;
+        ls = le + 1;
+        if (!*ls) break; /* trailing newline: no extra empty line */
+    }
+    if (!out.s) return NULL;
+    return out.s;
+}
+
+static int count_lines(const char *text) {
+    int n = 0;
+    for (const char *p = text; *p; p++)
+        if (*p == '\n') n++;
+    if (text[0] && text[strlen(text) - 1] != '\n') n++;
+    return n;
+}
+
+/* Extracts lines first..last (0-based, inclusive) joined with \n. */
+static char *extract_lines(const char *text, int first, int last) {
+    Buf out = {0};
+    int ln = 0;
+    for (const char *ls = text; *ls && ln <= last; ln++) {
+        const char *le = ls + strcspn(ls, "\n");
+        if (ln >= first) {
+            if (ln > first) buf_addn(&out, "\n", 1);
+            buf_addn(&out, ls, (size_t)(le - ls));
+        }
+        if (!*le) break;
+        ls = le + 1;
+    }
+    if (!out.s) {
+        out.s = malloc(1);
+        if (out.s) out.s[0] = '\0';
+    }
+    return out.s;
+}
+
+static void handle_formatting(Doc *d, const char *msg, int is_range) {
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[", g_id_json);
+    if (d && d->text && d->text[0]) {
+        int tab_size = json_get_int(msg, "tabSize");
+        int insert_spaces = json_get_bool(msg, "insertSpaces");
+        if (insert_spaces < 0) insert_spaces = 1;
+        char *formatted = format_text(d->text, tab_size, insert_spaces);
+        if (formatted) {
+            int lines = count_lines(d->text);
+            int first = 0, last = lines - 1;
+            if (is_range) {
+                int sl, sc, el, ec;
+                if (json_get_range(msg, &sl, &sc, &el, &ec)) {
+                    first = sl;
+                    last = el;
+                    if (last >= lines) last = lines - 1;
+                    if (first > last) first = last;
+                }
+            }
+            char *old_part = extract_lines(d->text, first, last);
+            char *new_part = extract_lines(formatted, first, last);
+            if (old_part && new_part && strcmp(old_part, new_part) != 0) {
+                const char *ls = line_start_at(d->text, last);
+                int end_col = col16(ls, ls + strcspn(ls, "\r\n"));
+                buf_text_edit(&b, first, 0, last, end_col, new_part);
+            } else if (!is_range && strcmp(d->text, formatted) != 0) {
+                /* Only the final newline differs. */
+                const char *ls = line_start_at(d->text, last);
+                int end_col = col16(ls, ls + strcspn(ls, "\r\n"));
+                buf_text_edit(&b, last, end_col, last, end_col, "\n");
+            }
+            free(old_part);
+            free(new_part);
+            free(formatted);
+        }
+    }
+    buf_adds(&b, "]}");
+    send_buf(&b);
+}
+
 /* Request id echoed back verbatim: JSON-RPC allows strings, and a
    numeric-only read would answer string ids with -1 or drop them. */
 static void parse_request_id(const char *msg) {
@@ -1286,7 +1457,7 @@ int main(int argc, char **argv) {
                 snprintf(g_root, sizeof g_root, "%s", root_path);
             }
             if (g_root[0]) index_build(g_root);
-            char out[1024];
+            char out[2048];
             snprintf(out, sizeof out,
                      "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"capabilities\":{"
                      "\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":false}},"
@@ -1297,6 +1468,8 @@ int main(int argc, char **argv) {
                      "\"hoverProvider\":true,"
                      "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},"
                      "\"documentSymbolProvider\":true,"
+                     "\"documentFormattingProvider\":true,"
+                     "\"documentRangeFormattingProvider\":true,"
                      "\"workspaceSymbolProvider\":true}}}", g_id_json);
             send_msg(out);
         } else if (!strcmp(method, "shutdown")) {
@@ -1391,6 +1564,12 @@ int main(int argc, char **argv) {
             json_get_str(msg, "newName", newname, sizeof newname);
             handle_rename(find_doc(uri),
                           json_get_int(msg, "line"), json_get_int(msg, "character"), newname);
+        } else if (!strcmp(method, "textDocument/formatting") ||
+                   !strcmp(method, "textDocument/rangeFormatting")) {
+            char uri[1024] = {0};
+            json_get_str(msg, "uri", uri, sizeof uri);
+            handle_formatting(find_doc(uri), msg,
+                              !strcmp(method, "textDocument/rangeFormatting"));
         } else if (!strcmp(method, "workspace/symbol")) {
             char query[256] = {0};
             json_get_str(msg, "query", query, sizeof query);
