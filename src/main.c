@@ -1756,7 +1756,7 @@ static void code_action_for_diag(Doc *d, Buf *b, int *first,
             int dist = edit_distance(name, g_syms[i].name);
             if (dist < best_dist) {
                 best_dist = dist;
-                snprintf(best, sizeof best, "%s", g_syms[i].name);
+                snprintf(best, sizeof best, "%.127s", g_syms[i].name);
             }
         }
         if (best[0]) {
