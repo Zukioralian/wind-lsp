@@ -342,6 +342,22 @@ def main():
                 "start": {"line": 1, "character": 1}, "end": {"line": 1, "character": 4}},
                 "missing compiler end range falls back to identifier")
 
+        # Wind 4.1.0 rejects arguments to JSON value methods.
+        json_text = ('func.main() {\n\tvar root = json.decode("{}")\n'
+                     '\tstr.s = root.get("a").str(1)\n\tconsole.print(s)\n}\n')
+        jsonp = os.path.join(tmp, "json_arg.wnd")
+        with open(jsonp, "w", encoding="utf-8") as f:
+            f.write(json_text)
+        json_uri = "file://" + jsonp
+        c.notify("textDocument/didOpen", {"textDocument": {
+            "uri": json_uri, "languageId": "wind", "version": 1,
+            "text": json_text}})
+        diags = c.wait_diagnostics(json_uri)
+        check(any(d.get("code") == "W2002" and
+                  "expects no arguments" in d.get("message", "")
+                  for d in diags),
+              f"JSON method argument diagnostic published (got {diags})")
+
         check_threads(c, tmp)
 
         # Unknown request must not hang.
