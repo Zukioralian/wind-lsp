@@ -1351,7 +1351,7 @@ static int word_in(const char *word, const char *const *list, size_t n) {
 }
 
 static int classify_ident(Doc *d, const char *word, const char *prev_nonspace,
-                          char next_nonspace, int line, int col) {
+                          const char *prev_word, char next_nonspace) {
     static const char *keywords[] = {
         "func", "worker", "global", "var", "const", "use", "take", "from",
         "if", "else", "while", "for", "in", "repeat", "loop", "break",
@@ -1374,8 +1374,12 @@ static int classify_ident(Doc *d, const char *word, const char *prev_nonspace,
         return TOK_TYPE;
     if (isupper((unsigned char)word[0]))
         return TOK_TYPE;
-    (void)line;
-    (void)col;
+    if (s && s->kind == 6)
+        return TOK_VARIABLE;
+    /* int.total and str.label declare a variable; obj.field reads one. */
+    if (prev_word && (word_in(prev_word, types, sizeof types / sizeof types[0]) ||
+                      !strcmp(prev_word, "var") || !strcmp(prev_word, "const")))
+        return TOK_VARIABLE;
     if ((s && s->kind == 3) || next_nonspace == '(')
         return TOK_FUNCTION;
     if (prev_nonspace && *prev_nonspace == '.')
@@ -1461,8 +1465,19 @@ static void handle_semantic_tokens(Doc *d, const char *msg, int is_range) {
                     const char *next = tok_end;
                     while (next < le && isblank((unsigned char)*next)) next++;
                     int col = col16(ls, tok_start);
+                    char prev_word[64] = {0};
+                    if (prev > ls && prev[-1] == '.') {
+                        const char *pw_end = prev - 1;
+                        const char *pw = pw_end;
+                        while (pw > ls && is_ident((unsigned char)pw[-1])) pw--;
+                        size_t pwl = (size_t)(pw_end - pw);
+                        if (pwl >= sizeof prev_word) pwl = sizeof prev_word - 1;
+                        memcpy(prev_word, pw, pwl);
+                        prev_word[pwl] = '\0';
+                    }
                     type = classify_ident(d, word, prev > ls ? prev - 1 : NULL,
-                                          next < le ? *next : '\0', ln, col);
+                                          prev_word[0] ? prev_word : NULL,
+                                          next < le ? *next : '\0');
                     for (int k = 0; k < g_nsyms; k++)
                         if (!strcmp(g_syms[k].name, word) &&
                             !strcmp(g_syms[k].uri, d->uri) &&
