@@ -1760,8 +1760,21 @@ static void code_action_for_diag(Doc *d, Buf *b, int *first,
             }
         }
         if (best[0]) {
+            /* The compiler range can cover the whole statement, so find
+               the name itself on that line before replacing it. */
+            const char *le = ls + strcspn(ls, "\r\n");
+            size_t nl = strlen(name);
+            int nsc = sc, nec = ec;
+            for (const char *p = ls; p + nl <= le; p++)
+                if (!strncmp(p, name, nl) &&
+                    (p == ls || !is_ident((unsigned char)p[-1])) &&
+                    !is_ident((unsigned char)p[nl])) {
+                    nsc = col16(ls, p);
+                    nec = col16(ls, p + nl);
+                    break;
+                }
             snprintf(title, sizeof title, "Change to '%s'", best);
-            buf_action(b, first, title, "quickfix", d->uri, sl, sc, el, ec, best);
+            buf_action(b, first, title, "quickfix", d->uri, sl, nsc, sl, nec, best);
         }
     } else if (strstr(message, "expects no arguments")) {
         const char *at = pos_to_ptr(d->text, sl, ec);
