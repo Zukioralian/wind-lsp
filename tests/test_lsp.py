@@ -74,9 +74,12 @@ def u16col(line, substring):
 
 
 class Client:
-    def __init__(self, cwd):
+    def __init__(self, cwd, env=None):
+        full_env = dict(os.environ)
+        if env:
+            full_env.update(env)
         self.p = subprocess.Popen([LSP, WIND], stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, cwd=cwd)
+                                  stdout=subprocess.PIPE, cwd=cwd, env=full_env)
 
     def send(self, obj):
         data = json.dumps(obj).encode()
@@ -361,6 +364,81 @@ def check_code_actions(c, tmp):
           "only source actions when requested")
 
 
+def check_packages(tmp):
+    proj = Path(tmp) / "proj"
+    proj.mkdir()
+    store = Path(tmp) / "store"
+    pure_sha = "a" * 64
+    native_sha = "b" * 64
+    pure_dir = store / "objects" / "sha256" / pure_sha
+    pure_dir.mkdir(parents=True)
+    (pure_dir / "mylib.wnd").write_text(
+        "func.triple(int.x) -> int { return x * 3 }\n"
+        "global int.answer = 42\n")
+    (pure_dir / "wind.toml").write_text(
+        'schema = 1\n[package]\nname = "mylib"\nversion = "0.1.0"\n'
+        'type = "pure"\nentry = "mylib.wnd"\n')
+    native_dir = store / "objects" / "sha256" / native_sha
+    native_dir.mkdir(parents=True)
+    (native_dir / "wind.toml").write_text(
+        'schema = 2\n[package]\nname = "demo"\ntype = "native"\n'
+        '[native]\nschema = 1\nmode = "manual"\nheaders = ["demo.h"]\n'
+        'functions = [\n'
+        '  {name="demo_add", symbol="demo_add", params=["int", "int"], '
+        'result="int", threading="thread_safe"},\n]\n')
+    (proj / "wind.lock").write_text(
+        'schema = 2\n\n[roots]\n'
+        f'mylib = "sha256:{pure_sha}"\ndemo = "sha256:{native_sha}"\n\n'
+        '[[package]]\nname = "mylib"\nversion = "0.1.0"\n'
+        f'source = "local:sha256:{pure_sha}"\nsha256 = "{pure_sha}"\n'
+        'target = "any"\nentry = "mylib.wnd"\n\n'
+        '[[package]]\nname = "demo"\nversion = "0.1.0"\n'
+        f'source = "local:sha256:{native_sha}"\nsha256 = "{native_sha}"\n'
+        'target = "x86_64-linux-gnu"\n')
+    main_text = ("use mylib\nuse demo\n"
+                 "console.print(triple(14))\n"
+                 "console.print(demo_add(1, 2))\n")
+    (proj / "main.wnd").write_text(main_text)
+    c = Client(str(proj), env={"WNDPKG_STORE": str(store)})
+    try:
+        c.request(1, "initialize", {"rootUri": proj.as_uri(), "capabilities": {}})
+        uri = (proj / "main.wnd").as_uri()
+        c.notify("textDocument/didOpen", {"textDocument": {
+            "uri": uri, "languageId": "wind", "version": 1, "text": main_text}})
+        c.wait_diagnostics(uri)
+        r = c.request(2, "textDocument/completion", {
+            "textDocument": {"uri": uri},
+            "position": {"line": 2, "character": 0}})
+        labels = {item["label"] for item in r["result"]}
+        check({"triple", "answer", "demo_add", "mylib", "demo"} <= labels,
+              f"package completion (got {sorted(labels)})")
+        r = c.request(3, "textDocument/definition", {
+            "textDocument": {"uri": uri},
+            "position": {"line": 2, "character": 15}})
+        res = r.get("result") or {}
+        check(res.get("uri", "").endswith("mylib.wnd"),
+              f"definition jumps into package snapshot (got {res})")
+        r = c.request(4, "textDocument/hover", {
+            "textDocument": {"uri": uri},
+            "position": {"line": 3, "character": 16}})
+        val = (r.get("result") or {}).get("contents", {}).get("value", "")
+        check("demo_add" in val and "thread_safe" in val,
+              f"native hover shows threading (got {val!r})")
+        r = c.request(5, "textDocument/rename", {
+            "textDocument": {"uri": uri},
+            "position": {"line": 2, "character": 15},
+            "newName": "quadruple"})
+        changes = (r.get("result") or {}).get("changes", {})
+        check(set(changes.keys()) == {uri},
+              f"rename does not edit package files (got {list(changes)})")
+        r = c.request(6, "shutdown", None)
+        c.notify("exit", {})
+        c.p.wait(timeout=5)
+    finally:
+        if c.p.poll() is None:
+            c.p.kill()
+
+
 def main():
     check_grammars()
     tmp = tempfile.mkdtemp(prefix="windlsp_")
@@ -544,6 +622,7 @@ def main():
         check_highlight_folding(c, tmp)
         check_semantic_tokens(c, tmp)
         check_code_actions(c, tmp)
+        check_packages(tmp)
 
         # Unknown request must not hang.
         r = c.request(12, "textDocument/unknownMethod", {})
