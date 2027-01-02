@@ -9,5 +9,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Wind 4.1.0
+        run: |
+          curl -fsSL -o /tmp/wind.tar.gz https://github.com/dz-red/Wind-Lang/releases/download/v4.1.0/wind-4.1.0-linux-x86_64.tar.gz
+          echo "93afaa234ecae7d7b392fb63e0e168b55b00afad3c97be855a4746b44c9d48d9  /tmp/wind.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/wind"
+          tar -xzf /tmp/wind.tar.gz -C "$HOME/wind"
+          "$HOME/wind/bin/wind" --version
       - run: make
-      - run: make test
+      - run: make test WIND="$HOME/wind/bin/wind"
