@@ -37,6 +37,7 @@ typedef struct {
     char uri[1024];
     char path[1024];
     char *text;
+    int from_package; /* installed snapshot: rename must not edit it */
 } SrcFile;
 
 typedef struct {
@@ -521,6 +522,7 @@ static void index_upsert(const char *uri, const char *path, const char *text) {
     index_drop_uri(uri);
     if (g_nfiles >= MAX_FILES || !text) return;
     SrcFile *f = &g_files[g_nfiles++];
+    f->from_package = 0;
     snprintf(f->uri, sizeof f->uri, "%s", uri);
     snprintf(f->path, sizeof f->path, "%s", path ? path : "");
     f->text = malloc(strlen(text) + 1);
@@ -627,6 +629,8 @@ static void walk_dir(const char *dir, int depth) {
     closedir(dp);
 }
 
+static void index_packages(const char *root);
+
 static void index_build(const char *root) {
     while (g_nfiles > 0) {
         g_nfiles--;
@@ -635,11 +639,210 @@ static void index_build(const char *root) {
     }
     g_nsyms = 0;
     if (root && root[0]) walk_dir(root, 0);
+    index_packages(root);
     /* Make sure every open buffer is indexed even outside the workspace. */
     for (int i = 0; i < g_ndocs; i++) {
         if (!g_docs[i].text) continue;
         index_upsert(g_docs[i].uri, g_docs[i].path, g_docs[i].text);
     }
+}
+
+/* ---------- installed wndpkg packages ---------- */
+
+#define MAX_PKGS 64
+static char g_pkg_names[MAX_PKGS][128];
+static int g_npkgs = 0;
+
+static void index_upsert_package(const char *uri, const char *path, const char *text) {
+    index_upsert(uri, path, text);
+    for (int i = 0; i < g_nfiles; i++)
+        if (!strcmp(g_files[i].uri, uri)) g_files[i].from_package = 1;
+}
+
+static void walk_package_dir(const char *dir, int depth) {
+    if (depth > 4 || g_nfiles >= MAX_FILES) return;
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char path[2048];
+        if (snprintf(path, sizeof path, "%s/%s", dir, de->d_name) >= (int)sizeof path)
+            continue;
+        struct stat st;
+        if (stat(path, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            walk_package_dir(path, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            size_t l = strlen(path);
+            if (l > 4 && !strcmp(path + l - 4, ".wnd")) {
+                char uri[1024];
+                path_to_uri(path, uri, sizeof uri);
+                char *txt = read_whole_file(path);
+                if (txt) {
+                    index_upsert_package(uri, path, txt);
+                    free(txt);
+                }
+            }
+        }
+        if (g_nfiles >= MAX_FILES) break;
+    }
+    closedir(dp);
+}
+
+/* Native packages declare their functions in wind.toml instead of .wnd
+   sources. Index those names so completion, hover and definition work
+   for them; the location points at the declaration in the manifest. */
+static void index_native_manifest(const char *dir) {
+    char path[2048];
+    snprintf(path, sizeof path, "%.2000s/wind.toml", dir);
+    char *toml = read_whole_file(path);
+    if (!toml) return;
+    char uri[1024];
+    path_to_uri(path, uri, sizeof uri);
+    const char *p = toml;
+    while ((p = strstr(p, "name")) != NULL) {
+        const char *q = p + 4;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != '=') { p = q; continue; }
+        q++;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != '"') { p = q; continue; }
+        const char *name_start = ++q;
+        const char *name_end = strchr(q, '"');
+        if (!name_end) break;
+        /* Only function entries carry params and a result nearby. */
+        const char *entry_end = strchr(name_end, '}');
+        const char *params = strstr(name_end, "params");
+        if (!entry_end || !params || params > entry_end) {
+            p = name_end + 1;
+            continue;
+        }
+        char name[128];
+        size_t nl = (size_t)(name_end - name_start);
+        if (nl >= sizeof name) nl = sizeof name - 1;
+        memcpy(name, name_start, nl);
+        name[nl] = '\0';
+        char param_list[256] = {0};
+        const char *lb = strchr(params, '[');
+        const char *rb = lb ? strchr(lb, ']') : NULL;
+        if (lb && rb && rb < entry_end) {
+            size_t j = 0;
+            for (const char *t = lb + 1; t < rb && j + 1 < sizeof param_list; t++)
+                if (*t != '"') param_list[j++] = *t;
+            param_list[j] = '\0';
+        }
+        char result[64] = "void";
+        const char *res = strstr(name_end, "result");
+        if (res && res < entry_end) {
+            const char *rq = strchr(res, '"');
+            const char *rq2 = rq ? strchr(rq + 1, '"') : NULL;
+            if (rq && rq2 && rq2 < entry_end) {
+                size_t rl = (size_t)(rq2 - rq - 1);
+                if (rl >= sizeof result) rl = sizeof result - 1;
+                memcpy(result, rq + 1, rl);
+                result[rl] = '\0';
+            }
+        }
+        char threading[32] = {0};
+        const char *thr = strstr(name_end, "threading");
+        if (thr && thr < entry_end) {
+            const char *tq = strchr(thr, '"');
+            const char *tq2 = tq ? strchr(tq + 1, '"') : NULL;
+            if (tq && tq2 && tq2 < entry_end) {
+                size_t tl = (size_t)(tq2 - tq - 1);
+                if (tl >= sizeof threading) tl = sizeof threading - 1;
+                memcpy(threading, tq + 1, tl);
+                threading[tl] = '\0';
+            }
+        }
+        char sig[512];
+        if (threading[0])
+            snprintf(sig, sizeof sig, "func.%s(%s) -> %s (%s)",
+                     name, param_list, result, threading);
+        else
+            snprintf(sig, sizeof sig, "func.%s(%s) -> %s", name, param_list, result);
+        int ln, col;
+        offset_to_pos(toml, (size_t)(name_start - toml), &ln, &col);
+        add_sym(3, name, strlen(name), uri, ln, col, sig);
+        p = entry_end + 1;
+    }
+    free(toml);
+}
+
+static int is_hex64(const char *s) {
+    if (strlen(s) != 64) return 0;
+    for (int i = 0; i < 64; i++)
+        if (!isxdigit((unsigned char)s[i])) return 0;
+    return 1;
+}
+
+static void index_one_package(const char *name, const char *sha) {
+    if (!name[0] || !is_hex64(sha)) return;
+    if (g_npkgs < MAX_PKGS)
+        snprintf(g_pkg_names[g_npkgs++], sizeof g_pkg_names[0], "%.127s", name);
+    char candidates[4][2048];
+    int ncand = 0;
+    const char *store = getenv("WNDPKG_STORE");
+    if (store && store[0]) {
+        snprintf(candidates[ncand++], sizeof candidates[0],
+                 "%s/objects/sha256/%s", store, sha);
+        snprintf(candidates[ncand++], sizeof candidates[0],
+                 "%s/packages/objects/sha256/%s", store, sha);
+    }
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (xdg && xdg[0])
+        snprintf(candidates[ncand++], sizeof candidates[0],
+                 "%s/wind/packages/objects/sha256/%s", xdg, sha);
+    const char *home = getenv("HOME");
+    if (home && home[0] && ncand < 4)
+        snprintf(candidates[ncand++], sizeof candidates[0],
+                 "%s/.local/share/wind/packages/objects/sha256/%s", home, sha);
+    for (int i = 0; i < ncand; i++) {
+        struct stat st;
+        if (stat(candidates[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+            walk_package_dir(candidates[i], 0);
+            index_native_manifest(candidates[i]);
+            return;
+        }
+    }
+}
+
+/* Reads wind.lock in the workspace root and indexes every installed
+   package snapshot from the wndpkg store. Package files are marked so
+   rename never edits them. */
+static void index_packages(const char *root) {
+    g_npkgs = 0;
+    if (!root || !root[0]) return;
+    char lock_path[2048];
+    snprintf(lock_path, sizeof lock_path, "%s/wind.lock", root);
+    char *lock = read_whole_file(lock_path);
+    if (!lock) return;
+    char name[128] = {0}, sha[128] = {0};
+    int in_package = 0;
+    for (char *line = lock; line && *line; ) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        char *t = line;
+        while (*t == ' ' || *t == '\t') t++;
+        if (!strncmp(t, "[[package]]", 11) ||
+            (t[0] == '[' && in_package)) {
+            if (in_package && name[0]) index_one_package(name, sha);
+            in_package = !strncmp(t, "[[package]]", 11);
+            name[0] = sha[0] = '\0';
+        } else if (in_package) {
+            char key[32] = {0}, value[128] = {0};
+            if (sscanf(t, "%31[^ =] = \"%127[^\"]\"", key, value) == 2) {
+                if (!strcmp(key, "name"))
+                    snprintf(name, sizeof name, "%.127s", value);
+                else if (!strcmp(key, "sha256"))
+                    snprintf(sha, sizeof sha, "%.127s", value);
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    if (in_package && name[0]) index_one_package(name, sha);
+    free(lock);
 }
 
 static Sym *find_sym(const char *name, const char *prefer_uri, int want_kind) {
@@ -862,6 +1065,14 @@ static void handle_completion(Doc *d, int line, int ch) {
             first = 0;
         }
     }
+    if (!prefix) {
+        for (int i = 0; i < g_npkgs; i++) {
+            buf_addf(&b, "%s{\"label\":", first ? "" : ",");
+            buf_json_str(&b, g_pkg_names[i]);
+            buf_adds(&b, ",\"kind\":9,\"detail\":\"package\"}");
+            first = 0;
+        }
+    }
     /* Local symbols first, then the rest of the workspace. */
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < g_nsyms; i++) {
@@ -1078,6 +1289,7 @@ static void handle_rename(Doc *d, int line, int ch, const char *new_name) {
     int first_file = 1;
     Occ occ[4096];
     for (int fi = 0; fi < g_nfiles; fi++) {
+        if (g_files[fi].from_package) continue;
         int n = collect_occurrences(g_files[fi].text, word, occ, 4096);
         if (n == 0) continue;
         buf_adds(&b, first_file ? "" : ",");
@@ -2080,6 +2292,8 @@ int main(int argc, char **argv) {
             char uri[1024] = {0};
             json_get_str(msg, "uri", uri, sizeof uri);
             handle_code_action(find_doc(uri), msg);
+        } else if (!strcmp(method, "workspace/didChangeWatchedFiles")) {
+            if (g_root[0]) index_build(g_root);
         } else if (!strcmp(method, "workspace/symbol")) {
             char query[256] = {0};
             json_get_str(msg, "query", query, sizeof query);
