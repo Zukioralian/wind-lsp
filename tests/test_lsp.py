@@ -439,6 +439,68 @@ def check_packages(tmp):
             c.p.kill()
 
 
+def check_scope(c, tmp):
+    uri = (Path(tmp) / "scope.wnd").as_uri()
+    text = ("global int.total = 0\n"          # 0
+            "func.a() {\n"                    # 1
+            "    int.total = 1\n"             # 2 local
+            "    console.print(total)\n"      # 3 local use
+            "}\n"                             # 4
+            "func.b(int.total) -> int {\n"     # 5 parameter
+            "    return total\n"              # 6 parameter use
+            "}\n"                             # 7
+            "func.c() {\n"                    # 8
+            "    console.print(total)\n"      # 9 global use
+            "}\n"                             # 10
+            "func.d() {\n"                    # 11
+            "    int.x = 1\n"                 # 12 outer
+            "    if x > 0 {\n"                # 13
+            "        int.x = 2\n"             # 14 inner
+            "        console.print(x)\n"      # 15 inner use
+            "    }\n"                         # 16
+            "    console.print(x)\n"          # 17 outer use
+            "}\n")                            # 18
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri, "languageId": "wind", "version": 1, "text": text}})
+    c.wait_diagnostics(uri)
+
+    def rename(rid, line, character, new):
+        r = c.request(rid, "textDocument/rename", {
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character},
+            "newName": new})
+        changes = (r.get("result") or {}).get("changes", {})
+        return sorted(e["range"]["start"]["line"]
+                      for edits in changes.values() for e in edits)
+
+    check(rename(90, 9, 19, "sum") == [0, 9],
+          "global rename skips shadowed locals and parameters")
+    check(rename(91, 3, 19, "local_total") == [2, 3],
+          "local rename stays in its function")
+    check(rename(92, 6, 12, "amount") == [5, 6],
+          "parameter rename covers declaration and use")
+    check(rename(93, 17, 19, "y") == [12, 13, 17],
+          "outer rename skips the shadowing inner block")
+    check(rename(94, 15, 23, "z") == [14, 15],
+          "inner rename stays in the inner block")
+    r = c.request(95, "textDocument/references", {
+        "textDocument": {"uri": uri},
+        "position": {"line": 9, "character": 19},
+        "context": {"includeDeclaration": True}})
+    lines = sorted(x["range"]["start"]["line"] for x in r["result"]
+                   if x["uri"] == uri)
+    check(lines == [0, 9], f"global references are scope aware (got {lines})")
+    r = c.request(96, "textDocument/prepareRename", {
+        "textDocument": {"uri": uri},
+        "position": {"line": 3, "character": 19}})
+    check((r.get("result") or {}).get("placeholder") == "total",
+          f"prepareRename on a local (got {r})")
+    r = c.request(97, "textDocument/prepareRename", {
+        "textDocument": {"uri": uri},
+        "position": {"line": 3, "character": 6}})
+    check("error" in r, "prepareRename rejects an unknown name")
+
+
 def main():
     check_grammars()
     tmp = tempfile.mkdtemp(prefix="windlsp_")
@@ -623,6 +685,7 @@ def main():
         check_semantic_tokens(c, tmp)
         check_code_actions(c, tmp)
         check_packages(tmp)
+        check_scope(c, tmp)
 
         # Unknown request must not hang.
         r = c.request(12, "textDocument/unknownMethod", {})
