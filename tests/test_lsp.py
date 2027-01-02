@@ -230,6 +230,40 @@ def check_formatting(c, tmp):
           "tab indentation when insertSpaces is false")
 
 
+def check_highlight_folding(c, tmp):
+    uri = (Path(tmp) / "fold.wnd").as_uri()
+    text = ("// first\n"
+            "// second\n"
+            "/* block\n"
+            "   comment */\n"
+            "global int.total = 0\n"
+            "func.main() {\n"
+            "    total = total + 1\n"
+            "    if total > 0 {\n"
+            "        console.print(total)\n"
+            "        console.print(\"{\")\n"
+            "    }\n"
+            "}\n")
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri, "languageId": "wind", "version": 1, "text": text}})
+    c.wait_diagnostics(uri)
+    r = c.request(83, "textDocument/documentHighlight", {
+        "textDocument": {"uri": uri},
+        "position": {"line": 6, "character": 5}})
+    kinds = {(h["range"]["start"]["line"], h["range"]["start"]["character"]): h["kind"]
+             for h in r["result"]}
+    check(kinds.get((4, 11)) == 3, f"highlight marks declaration as write (got {kinds})")
+    check(kinds.get((6, 4)) == 2 and kinds.get((6, 12)) == 2,
+          "highlight marks uses as read")
+    check(len(kinds) == 5, f"highlight count (got {kinds})")
+    r = c.request(84, "textDocument/foldingRange", {"textDocument": {"uri": uri}})
+    folds = {(f["startLine"], f["endLine"], f.get("kind")) for f in r["result"]}
+    check((5, 10, None) in folds, f"function fold (got {folds})")
+    check((7, 9, None) in folds, "nested block fold")
+    check((0, 1, "comment") in folds, "line comment fold")
+    check((2, 3, "comment") in folds, "block comment fold")
+
+
 def main():
     check_grammars()
     tmp = tempfile.mkdtemp(prefix="windlsp_")
@@ -248,7 +282,8 @@ def main():
         caps = r["result"]["capabilities"]
         for key in ("definitionProvider", "referencesProvider", "renameProvider",
                     "hoverProvider", "signatureHelpProvider", "workspaceSymbolProvider",
-                    "documentFormattingProvider", "documentRangeFormattingProvider"):
+                    "documentFormattingProvider", "documentRangeFormattingProvider",
+                    "documentHighlightProvider", "foldingRangeProvider"):
             check(bool(caps.get(key)), f"capability {key}")
         c.notify("initialized", {})
 
@@ -408,6 +443,7 @@ def main():
 
         check_threads(c, tmp)
         check_formatting(c, tmp)
+        check_highlight_folding(c, tmp)
 
         # Unknown request must not hang.
         r = c.request(12, "textDocument/unknownMethod", {})
