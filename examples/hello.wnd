@@ -12,3 +12,5 @@ func.main() {
     console.print(greeting)
     console.print(total)
 }
+
+main()
