@@ -1,0 +1,14 @@
+// A small program to open in an editor with wind-lsp attached.
+// Try hover on greeting, definition on add, and rename on total.
+
+global str.greeting = "hello"
+
+func.add(int.a, int.b) -> int {
+    return a + b
+}
+
+func.main() {
+    int.total = add(20, 22)
+    console.print(greeting)
+    console.print(total)
+}
