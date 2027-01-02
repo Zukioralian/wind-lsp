@@ -1222,6 +1222,118 @@ static void handle_workspace_symbol(const char *query) {
     send_buf(&b);
 }
 
+/* ---------- document highlight and folding ---------- */
+
+static void handle_document_highlight(Doc *d, int line, int ch) {
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[", g_id_json);
+    char word[128];
+    size_t wlen = (d && d->text) ? word_at_pos(d->text, line, ch, word, sizeof word) : 0;
+    if (wlen > 0) {
+        Occ occ[4096];
+        int n = collect_occurrences(d->text, word, occ, 4096);
+        for (int i = 0; i < n; i++) {
+            int kind = 2; /* Read */
+            for (int k = 0; k < g_nsyms; k++)
+                if (!strcmp(g_syms[k].name, word) && !strcmp(g_syms[k].uri, d->uri) &&
+                    g_syms[k].line == occ[i].line && g_syms[k].col == occ[i].col16)
+                    kind = 3; /* Write: the declaration itself */
+            buf_addf(&b, "%s{\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
+                         "\"end\":{\"line\":%d,\"character\":%d}},\"kind\":%d}",
+                     i ? "," : "", occ[i].line, occ[i].col16,
+                     occ[i].line, occ[i].col16 + occ[i].len16, kind);
+        }
+    }
+    buf_adds(&b, "]}");
+    send_buf(&b);
+}
+
+typedef struct {
+    int start_line, end_line;
+    const char *kind; /* NULL for a brace block */
+} Fold;
+
+static void handle_folding_range(Doc *d) {
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[", g_id_json);
+    if (d && d->text) {
+        Fold folds[1024];
+        int nfolds = 0;
+        int stack[256];
+        int nstack = 0;
+        int block_comment = 0, comment_start = -1;
+        int line_comment_run = -1, line_comment_last = -1;
+        int ln = 0;
+        for (const char *ls = d->text; *ls; ln++) {
+            const char *le = ls + strcspn(ls, "\n");
+            const char *t = ls;
+            while (t < le && isblank((unsigned char)*t)) t++;
+            int is_line_comment = !block_comment && !strncmp(t, "//", 2);
+            if (is_line_comment) {
+                if (line_comment_run < 0) line_comment_run = ln;
+                line_comment_last = ln;
+            } else if (line_comment_run >= 0) {
+                if (line_comment_last > line_comment_run && nfolds < 1024)
+                    folds[nfolds++] = (Fold){line_comment_run, line_comment_last, "comment"};
+                line_comment_run = -1;
+            }
+            for (const char *p = ls; p < le; p++) {
+                if (block_comment) {
+                    if (!strncmp(p, "*/", 2)) {
+                        block_comment = 0;
+                        if (comment_start >= 0 && ln > comment_start && nfolds < 1024)
+                            folds[nfolds++] = (Fold){comment_start, ln, "comment"};
+                        comment_start = -1;
+                        p++;
+                    }
+                    continue;
+                }
+                if (!strncmp(p, "//", 2)) break;
+                if (!strncmp(p, "/*", 2)) {
+                    block_comment = 1;
+                    comment_start = ln;
+                    p++;
+                    continue;
+                }
+                if (*p == '"') {
+                    while (++p < le && *p != '"')
+                        if (*p == '\\' && p + 1 < le) p++;
+                    if (p >= le) break;
+                    continue;
+                }
+                if (*p == '{') {
+                    if (nstack < 256) stack[nstack++] = ln;
+                } else if (*p == '}' && nstack > 0) {
+                    int start = stack[--nstack];
+                    /* End on the line before the closing brace so the
+                       brace stays visible when folded. */
+                    if (ln - 1 > start && nfolds < 1024)
+                        folds[nfolds++] = (Fold){start, ln - 1, NULL};
+                }
+            }
+            if (!*le) break;
+            ls = le + 1;
+        }
+        if (line_comment_run >= 0 && line_comment_last > line_comment_run && nfolds < 1024)
+            folds[nfolds++] = (Fold){line_comment_run, line_comment_last, "comment"};
+        for (int i = 0; i < nfolds; i++)
+            for (int j = i + 1; j < nfolds; j++)
+                if (folds[j].start_line < folds[i].start_line) {
+                    Fold tmp = folds[i];
+                    folds[i] = folds[j];
+                    folds[j] = tmp;
+                }
+        for (int i = 0; i < nfolds; i++) {
+            buf_addf(&b, "%s{\"startLine\":%d,\"endLine\":%d",
+                     i ? "," : "", folds[i].start_line, folds[i].end_line);
+            if (folds[i].kind) buf_addf(&b, ",\"kind\":\"%s\"", folds[i].kind);
+            buf_adds(&b, "}");
+        }
+    }
+    buf_adds(&b, "]}");
+    send_buf(&b);
+}
+
 /* ---------- formatting ---------- */
 
 /* Reads params.range start/end. Returns 1 when a range was present. */
@@ -1469,6 +1581,8 @@ int main(int argc, char **argv) {
                      "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},"
                      "\"documentSymbolProvider\":true,"
                      "\"documentFormattingProvider\":true,"
+                     "\"documentHighlightProvider\":true,"
+                     "\"foldingRangeProvider\":true,"
                      "\"documentRangeFormattingProvider\":true,"
                      "\"workspaceSymbolProvider\":true}}}", g_id_json);
             send_msg(out);
@@ -1570,6 +1684,15 @@ int main(int argc, char **argv) {
             json_get_str(msg, "uri", uri, sizeof uri);
             handle_formatting(find_doc(uri), msg,
                               !strcmp(method, "textDocument/rangeFormatting"));
+        } else if (!strcmp(method, "textDocument/documentHighlight")) {
+            char uri[1024] = {0};
+            json_get_str(msg, "uri", uri, sizeof uri);
+            handle_document_highlight(find_doc(uri),
+                                      json_get_int(msg, "line"), json_get_int(msg, "character"));
+        } else if (!strcmp(method, "textDocument/foldingRange")) {
+            char uri[1024] = {0};
+            json_get_str(msg, "uri", uri, sizeof uri);
+            handle_folding_range(find_doc(uri));
         } else if (!strcmp(method, "workspace/symbol")) {
             char query[256] = {0};
             json_get_str(msg, "query", query, sizeof query);
