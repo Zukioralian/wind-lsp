@@ -26,6 +26,10 @@ make
 - Hover shows a function signature, or a variable or type declaration (`hover`)
 - Parameter hints while calling a function (`signatureHelp`, on `(` and `,`)
 - Symbols in the file (`documentSymbol`) and symbol search across the project (`workspace/symbol`)
+- Document and range formatting (`formatting`, `rangeFormatting`). Indentation follows brace depth, trailing whitespace goes away, and the file ends with a newline. Line contents stay as written, and lines inside a block comment keep their indentation.
+- Occurrence highlighting in the file (`documentHighlight`), folding for blocks and comments (`foldingRange`), and semantic tokens (`semanticTokens/full`, `semanticTokens/range`) for keywords, types, functions, variables, properties, strings, numbers and comments.
+- Quick fixes (`codeAction`): declare a missing variable, change a name to a similar one from the index, drop arguments from a call that takes none, drop the value from a `return` in a void function, rename a duplicate declaration. A separate action formats the document.
+- Rename and references follow scopes. A local variable or a parameter is renamed only inside its block, a nested declaration with the same name stays untouched, and a global name is left alone where a local one shadows it. The editor can check the position first (`prepareRename`).
 - Columns are converted from UTF-8 bytes to UTF-16 units, so Cyrillic and emoji do not shift error highlights.
 
 ## Threads in Hosted
@@ -42,7 +46,11 @@ Hover over `double` and the signature shows `worker`. A second `job.join()` call
 
 On `initialize` the server takes `rootUri` or `rootPath` and looks for `.wnd` files in the project's subfolders. Functions, `struct`, `class` and `interface` declarations and global variables go into the index, including `global var` and `global Channel<unique<int.list>>.messages`. Hidden folders, `node_modules`, `target` and `build` are skipped. Limits: 256 files and 4096 declarations.
 
-For open files the server reads the text from the editor. References and rename see unsaved edits, but names are compared without scope or overload resolution. Check the edit list before renaming. Declarations from packages outside the workspace are not read.
+For open files the server reads the text from the editor, so references and rename see unsaved edits. Scopes come from blocks and declarations in the text, with no full type or overload analysis.
+
+Installed packages come from `wind.lock` in the project root. The server finds snapshots in the wndpkg store (`WNDPKG_STORE`, otherwise `~/.local/share/wind/packages`), indexes the `.wnd` files in them, and for native packages reads the function list from the snapshot `wind.toml`, threading notes included when present. Package names appear in completion, and definition jumps into the snapshot. Rename never edits package files. When `wind.lock` changes, the server rereads the index on a `workspace/didChangeWatchedFiles` notification if the editor sends one.
+
+The server is single-threaded: requests run one at a time, and the compiler check runs as a separate process. Three examples in plain Wind live in `examples`: `hello.wnd`, `threads.wnd` and `types.wnd`. Each runs with `wind run examples/hello.wnd`.
 
 ## Tests
 
