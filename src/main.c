@@ -1678,6 +1678,193 @@ static void handle_formatting(Doc *d, const char *msg, int is_range) {
     send_buf(&b);
 }
 
+/* ---------- code actions ---------- */
+
+static int edit_distance(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la > 64 || lb > 64) return 99;
+    int prev[65], cur[65];
+    for (size_t j = 0; j <= lb; j++) prev[j] = (int)j;
+    for (size_t i = 1; i <= la; i++) {
+        cur[0] = (int)i;
+        for (size_t j = 1; j <= lb; j++) {
+            int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+            int del = prev[j] + 1, ins = cur[j - 1] + 1, sub = prev[j - 1] + cost;
+            cur[j] = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+        }
+        memcpy(prev, cur, (lb + 1) * sizeof(int));
+    }
+    return prev[lb];
+}
+
+static void buf_action(Buf *b, int *first, const char *title, const char *kind,
+                       const char *uri, int sl, int sc, int el, int ec,
+                       const char *new_text) {
+    buf_addf(b, "%s{\"title\":", *first ? "" : ",");
+    buf_json_str(b, title);
+    buf_addf(b, ",\"kind\":\"%s\",\"edit\":{\"changes\":{", kind);
+    buf_json_str(b, uri);
+    buf_adds(b, ":[");
+    buf_text_edit(b, sl, sc, el, ec, new_text);
+    buf_adds(b, "]}}}");
+    *first = 0;
+}
+
+/* Brace depth at the start of a line, for choosing a declaration form. */
+static int depth_at_line(const char *text, int target) {
+    int depth = 0, block_comment = 0, ln = 0;
+    for (const char *ls = text; *ls && ln < target; ln++) {
+        const char *le = ls + strcspn(ls, "\n");
+        int leading = 0;
+        depth += line_brace_delta(ls, le, &block_comment, &leading);
+        if (depth < 0) depth = 0;
+        if (!*le) break;
+        ls = le + 1;
+    }
+    return depth;
+}
+
+static void code_action_for_diag(Doc *d, Buf *b, int *first,
+                                 int sl, int sc, int el, int ec,
+                                 const char *message) {
+    char name[128] = {0};
+    const char *quote = strchr(message, '\'');
+    if (quote && quote[1]) {
+        const char *endq = strchr(quote + 1, '\'');
+        if (endq && (size_t)(endq - quote - 1) < sizeof name) {
+            memcpy(name, quote + 1, (size_t)(endq - quote - 1));
+            name[endq - quote - 1] = '\0';
+        }
+    }
+    if (strstr(message, "is not declared") && valid_ident(name)) {
+        const char *ls = line_start_at(d->text, sl);
+        int indent = 0;
+        while (ls[indent] == ' ' || ls[indent] == '\t') indent++;
+        char decl[256];
+        if (depth_at_line(d->text, sl) > 0)
+            snprintf(decl, sizeof decl, "%.*svar %s = 0\n", indent, ls, name);
+        else
+            snprintf(decl, sizeof decl, "global var %s = 0\n", name);
+        char title[192];
+        snprintf(title, sizeof title, "Declare variable '%s'", name);
+        buf_action(b, first, title, "quickfix", d->uri, sl, 0, sl, 0, decl);
+        /* A near miss in the index is often the intended name. */
+        char best[128] = {0};
+        int best_dist = 3;
+        for (int i = 0; i < g_nsyms; i++) {
+            if (!strcmp(g_syms[i].name, name)) continue;
+            int dist = edit_distance(name, g_syms[i].name);
+            if (dist < best_dist) {
+                best_dist = dist;
+                snprintf(best, sizeof best, "%s", g_syms[i].name);
+            }
+        }
+        if (best[0]) {
+            snprintf(title, sizeof title, "Change to '%s'", best);
+            buf_action(b, first, title, "quickfix", d->uri, sl, sc, el, ec, best);
+        }
+    } else if (strstr(message, "expects no arguments")) {
+        const char *at = pos_to_ptr(d->text, sl, ec);
+        const char *le = at + strcspn(at, "\r\n");
+        const char *open = NULL;
+        for (const char *p = at; p < le; p++)
+            if (*p == '(') { open = p; break; }
+        if (open) {
+            int depth = 0;
+            const char *close = NULL;
+            for (const char *p = open; p < le; p++) {
+                if (*p == '(') depth++;
+                else if (*p == ')' && --depth == 0) { close = p; break; }
+            }
+            if (close && close > open + 1) {
+                const char *ls = line_start_at(d->text, sl);
+                buf_action(b, first, "Remove arguments", "quickfix", d->uri,
+                           sl, col16(ls, open + 1), sl, col16(ls, close), "");
+            }
+        }
+    } else if (strstr(message, "void function cannot return a value")) {
+        buf_action(b, first, "Remove return value", "quickfix", d->uri,
+                   sl, sc, el, ec, "");
+    } else if (strstr(message, "already declared") && valid_ident(name)) {
+        const char *ls = line_start_at(d->text, sl);
+        const char *le = ls + strcspn(ls, "\r\n");
+        size_t nl = strlen(name);
+        for (const char *p = ls; p + nl <= le; p++) {
+            if (!strncmp(p, name, nl) &&
+                (p == ls || !is_ident((unsigned char)p[-1])) &&
+                !is_ident((unsigned char)p[nl])) {
+                char renamed[160], title[224];
+                snprintf(renamed, sizeof renamed, "%s2", name);
+                snprintf(title, sizeof title, "Rename this declaration to '%s'", renamed);
+                buf_action(b, first, title, "quickfix", d->uri,
+                           sl, col16(ls, p), sl, col16(ls, p + nl), renamed);
+                break;
+            }
+        }
+    }
+}
+
+static void handle_code_action(Doc *d, const char *msg) {
+    Buf b = {0};
+    buf_addf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[", g_id_json);
+    int first = 1;
+    if (d && d->text) {
+        const char *only = json_find_key(msg, "only");
+        int want_quickfix = !only || strstr(only, "\"quickfix\"") != NULL;
+        int want_source = !only || strstr(only, "\"source\"") != NULL;
+        if (want_quickfix) {
+            const char *diags = json_find_key(msg, "diagnostics");
+            const char *p = diags ? strchr(diags, '[') : NULL;
+            while (p && *p) {
+                p = strchr(p, '{');
+                if (!p) break;
+                /* Balance braces, skipping string contents. */
+                int depth = 0, in_str = 0, esc = 0;
+                const char *q = p;
+                for (; *q; q++) {
+                    if (in_str) {
+                        if (esc) esc = 0;
+                        else if (*q == '\\') esc = 1;
+                        else if (*q == '"') in_str = 0;
+                    } else if (*q == '"') in_str = 1;
+                    else if (*q == '{') depth++;
+                    else if (*q == '}' && --depth == 0) { q++; break; }
+                }
+                size_t len = (size_t)(q - p);
+                char *obj = malloc(len + 1);
+                if (!obj) break;
+                memcpy(obj, p, len);
+                obj[len] = '\0';
+                int sl, sc, el, ec;
+                char message[1024] = {0};
+                if (json_get_range(obj, &sl, &sc, &el, &ec) &&
+                    json_get_str(obj, "message", message, sizeof message))
+                    code_action_for_diag(d, &b, &first, sl, sc, el, ec, message);
+                free(obj);
+                p = q;
+                /* Stop at the end of the diagnostics array. */
+                const char *next = p;
+                while (*next == ' ' || *next == '\t' || *next == '\n' || *next == '\r')
+                    next++;
+                if (*next == ']') break;
+            }
+        }
+        if (want_source) {
+            char *formatted = format_text(d->text, 4, 1);
+            if (formatted && strcmp(formatted, d->text) != 0) {
+                int lines = count_lines(d->text);
+                const char *ls = line_start_at(d->text, lines - 1);
+                int end_col = col16(ls, ls + strcspn(ls, "\r\n"));
+                buf_action(&b, &first, "Format document", "source", d->uri,
+                           0, 0, lines - 1, end_col, formatted);
+            }
+            free(formatted);
+        }
+    }
+    buf_adds(&b, "]}");
+    send_buf(&b);
+}
+
 /* Request id echoed back verbatim: JSON-RPC allows strings, and a
    numeric-only read would answer string ids with -1 or drop them. */
 static void parse_request_id(const char *msg) {
@@ -1755,6 +1942,8 @@ int main(int argc, char **argv) {
                      "\"documentSymbolProvider\":true,"
                      "\"documentFormattingProvider\":true,"
                      "\"documentHighlightProvider\":true,"
+                     "\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"source\"]},"
+
                      "\"foldingRangeProvider\":true,"
                      "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"property\",\"string\",\"number\",\"comment\"],\"tokenModifiers\":[\"declaration\"]},\"full\":true,\"range\":true},"
 
@@ -1874,6 +2063,10 @@ int main(int argc, char **argv) {
             json_get_str(msg, "uri", uri, sizeof uri);
             handle_semantic_tokens(find_doc(uri), msg,
                                    !strcmp(method, "textDocument/semanticTokens/range"));
+        } else if (!strcmp(method, "textDocument/codeAction")) {
+            char uri[1024] = {0};
+            json_get_str(msg, "uri", uri, sizeof uri);
+            handle_code_action(find_doc(uri), msg);
         } else if (!strcmp(method, "workspace/symbol")) {
             char query[256] = {0};
             json_get_str(msg, "query", query, sizeof query);
