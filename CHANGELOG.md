@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Checked against Wind 4.1.0. Diagnostics from the compiler now cover
+  the new error for arguments passed to JSON value methods, and CI runs
+  the end-to-end test with the Wind 4.1.0 binary.
+
 ## 0.1.1
 
 - The server no longer dies when the `wind` binary is missing from `PATH`.
